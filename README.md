@@ -2,35 +2,66 @@
 
 A small, issue-driven development workflow runner for solo-founder repositories.
 
-The first implementation deliberately uses **Codex as the coding harness** and GitHub as the mobile control surface. The orchestrator owns workflow state, human decision gates, independent review, deterministic verification, and publication boundaries. The coding harness does not decide when work is complete or publish directly to `main`.
+The current implementation uses **Codex as the coding harness** and GitHub as the mobile control surface. The orchestrator owns workflow state, human decision gates, verification/review routing, model budgets and publication boundaries. A coding harness does not decide when its own work is complete or publish directly to `main`.
 
-## V1 workflow
+## Core idea
+
+The GitHub issue already knows how it should be executed.
+
+`dev-orchestrator` parses the issue's `Workflow requirements` section and builds the execution path from it rather than applying the same expensive workflow to every issue.
+
+Example:
+
+```md
+## Workflow requirements
+- Normal implementation flow: Yes
+- Owner architecture decision first: No
+- Fresh independent review: Yes
+- Adversarial security review: Yes
+- Browser verification: No
+- Migration verification: No unless the approved contract requires an additive change
+```
+
+## Optimized workflow
 
 ```text
-select next backlog issue
+BACKLOG
+  ↓
+deterministic pre-flight
+  ↓
+parse issue workflow requirements + risk
   ↓
 plan
-  ↓
-owner gate only when materially required
+  ├─ known/new material owner decision → GitHub phone gate
+  └─ ordinary reversible choices → continue automatically
   ↓
 implement in isolated worktree
   ↓
-deterministic verification
+baseline deterministic verification
   ↓
-fresh independent review
+checkpoint commit
   ↓
-bounded remediation/re-review
+issue-routed special verification
+  ├─ browser when required
+  ├─ migration when required
+  └─ external service when required
+  ↓
+issue-routed fresh reviews
+  ├─ independent review when required
+  └─ separate adversarial security review when required
+  ↓
+bounded remediation + re-verification/re-review
   ↓
 final deterministic verification
   ↓
-update backlog + changelog
+assert exact reviewed implementation SHA
   ↓
-commit + push issue branch
+update backlog + changelog only
   ↓
-create merge-ready PR
+push issue branch + create/reuse merge-ready PR
 ```
 
-The owner is interrupted only for a real product/architecture/security/data/billing/infrastructure/irreversible decision, or when bounded remediation cannot get the work to a passing state.
+The owner is interrupted only for a material product/architecture/security/data/billing/infrastructure/scope/irreversible decision, a production boundary, or a blocker the bounded workflow cannot resolve safely.
 
 ## Requirements
 
@@ -58,50 +89,90 @@ pnpm install
 cp workflow.example.yml workflow.yml
 ```
 
-Edit `workflow.yml` so `repositoryPath` points to the absolute path of the local target repository.
+Edit `workflow.yml` so `repositoryPath` points to the absolute path of the locally cloned target repository.
 
-Example for ROI Calculator:
+The checked-in `workflow.example.yml` contains the complete current configuration, including verification retry budgets and model-budget bindings.
 
-```yaml
-repository: jurreCNSDR/roi-calculator
-repositoryPath: /Users/you/code/roi-calculator
-backlogPath: docs/BACKLOG.md
-baseBranch: main
-maxReviewCycles: 2
-validation:
-  - pnpm lint
-  - pnpm typecheck
-  - pnpm test
-  - pnpm build
-```
+## Phone workflow
 
-## Commands
-
-Start the next issue and stay alive for phone-based GitHub decisions:
+Start the next issue and stay alive for GitHub decisions:
 
 ```bash
 pnpm dev -- run --watch
 ```
 
-When the workflow needs input, it comments on the target GitHub issue. Reply from GitHub mobile with:
+When owner judgement is required, the orchestrator comments on the target GitHub issue with the concrete question, recommendation and whether the answer is issue-only or durable.
+
+Reply from the repository-owner account in GitHub mobile:
 
 ```text
 /decision <your answer>
 ```
 
-The runner polls the issue and continues automatically.
+Only repository-owner decision comments are accepted. The runner continues automatically when `--watch` is active.
 
-If the runner was stopped while waiting for input:
+If the process was stopped:
 
 ```bash
 pnpm dev -- resume --watch
 ```
 
-Inspect saved state:
+Inspect saved state and evidence:
 
 ```bash
 pnpm dev -- status
 ```
+
+## Model budgets
+
+The workflow does **not** choose a provider/model directly. It chooses a budget class from workflow role + issue risk:
+
+```text
+economy
+balanced
+coding
+premium
+critical
+```
+
+Current Codex defaults:
+
+| Role/class | Current default |
+| --- | --- |
+| economy | GPT-5.6 Luna / low |
+| balanced | GPT-5.6 Terra / medium |
+| coding | GPT-5.3-Codex / high |
+| premium | GPT-5.6 Sol / high |
+| critical | GPT-5.6 Sol / xhigh |
+
+High-risk issues deterministically escalate judgement-heavy stages. Deterministic backlog/Git/GitHub/test/state operations use no model.
+
+This abstraction is the basis for later OpenCode support: an `OpenCodeHarness` can map the same budget classes to provider-qualified cloud or local models without changing workflow semantics.
+
+See `docs/MODEL_BUDGETS.md` for the decision and rationale.
+
+## Safety and scope boundaries
+
+V1 intentionally does **not**:
+
+- merge to `main`
+- deploy to production
+- autonomously use production credentials
+- silently broaden issue scope
+- allow reviewers to turn suggestions into current-issue scope
+- run multiple repositories concurrently
+- provide a custom dashboard
+- use OpenCode/local inference yet
+
+A successful run ends at `READY_TO_MERGE`. The pull request contains `Closes #<issue>` so the target issue closes when the owner merges.
+
+## Evidence boundary
+
+Verification and review evidence is associated with exact Git commit SHAs. If implementation changes, required special verification and reviews run again.
+
+Before finalization, `HEAD` must equal the reviewed implementation SHA. After review, only the configured backlog/changelog files may change before the branch is pushed.
+
+## Development
 
 Run repository checks:
 
@@ -111,27 +182,9 @@ pnpm test
 pnpm build
 ```
 
-## Current boundaries
+## Design docs
 
-V1 intentionally does **not**:
-
-- merge to `main`
-- deploy to production
-- hold production credentials
-- autonomously change issue scope
-- run multiple repositories concurrently
-- provide a custom dashboard
-- route between multiple model providers
-- use OpenCode/local inference yet
-
-A successful run ends at `READY_TO_MERGE`; the pull request contains `Closes #<issue>` so the target issue closes when the owner merges.
-
-## Design
-
-See:
-
-- `docs/ARCHITECTURE.md`
-- `docs/WORKFLOW.md`
-- `AGENTS.md`
-
-The harness boundary is intentionally replaceable so OpenCode and local/OpenAI-compatible models can be added later without rewriting workflow semantics.
+- `docs/WORKFLOW.md` — complete execution contract and human gates
+- `docs/MODEL_BUDGETS.md` — role/risk budget policy and OpenCode bridge
+- `docs/ARCHITECTURE.md` — component and trust-boundary design
+- `AGENTS.md` — execution constraints for changes to this repository
