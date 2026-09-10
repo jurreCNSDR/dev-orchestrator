@@ -45,6 +45,23 @@ export class GitHubClient {
     });
   }
 
+  async latestDecision(issueNumber: number, sinceIso?: string): Promise<string | null> {
+    const comments = await this.octokit.paginate(this.octokit.issues.listComments, {
+      owner: this.owner,
+      repo: this.repo,
+      issue_number: issueNumber,
+      per_page: 100
+    });
+
+    const candidates = comments
+      .filter((comment) => !sinceIso || new Date(comment.created_at) > new Date(sinceIso))
+      .map((comment) => (comment.body ?? "").trim())
+      .filter((body) => body.toLowerCase().startsWith("/decision "));
+
+    if (!candidates.length) return null;
+    return candidates.at(-1)!.slice("/decision ".length).trim() || null;
+  }
+
   async createPullRequest(input: {
     title: string;
     head: string;
