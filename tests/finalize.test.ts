@@ -17,10 +17,11 @@ async function tempDir(): Promise<string> {
 }
 
 describe("finalization", () => {
-  it("marks only the requested open backlog row complete", async () => {
+  it("marks only the requested open backlog row complete and is idempotent", async () => {
     const dir = await tempDir();
     await writeFile(join(dir, "BACKLOG.md"), "- [ ] #8 — First\n- [ ] #9 — Second\n", "utf8");
 
+    await markBacklogComplete(dir, "BACKLOG.md", 8);
     await markBacklogComplete(dir, "BACKLOG.md", 8);
 
     expect(await readFile(join(dir, "BACKLOG.md"), "utf8")).toBe(
@@ -28,7 +29,7 @@ describe("finalization", () => {
     );
   });
 
-  it("inserts a new changelog entry before earlier dated entries", async () => {
+  it("inserts a new changelog entry before earlier dated entries without duplicating it", async () => {
     const dir = await tempDir();
     await writeFile(
       join(dir, "CHANGELOG.md"),
@@ -36,21 +37,26 @@ describe("finalization", () => {
       "utf8"
     );
 
-    await insertChangelogEntry({
+    const entry = {
       repositoryPath: dir,
       changelogPath: "CHANGELOG.md",
       repository: "owner/repo",
       issueNumber: 8,
       issueTitle: "New outcome",
-      execution: { summary: "Delivered the requested behavior.", validation: [], risks: [] },
+      execution: { status: "COMPLETED" as const, summary: "Delivered the requested behavior.", validation: [], risks: [] },
       verification: { passed: true, checks: [{ command: "pnpm test", passed: true, output: "ok" }] },
       reviewCycle: 0,
-      findings: []
-    });
+      findings: [],
+      reviewsRequired: true
+    };
+
+    await insertChangelogEntry(entry);
+    await insertChangelogEntry(entry);
 
     const result = await readFile(join(dir, "CHANGELOG.md"), "utf8");
     expect(result.indexOf("New outcome")).toBeLessThan(result.indexOf("Earlier"));
     expect(result).toContain("`pnpm test`");
-    expect(result).toContain("No unresolved in-scope review findings remain.");
+    expect(result).toContain("No unresolved in-scope findings remain.");
+    expect(result.match(/issues\/8/g)).toHaveLength(1);
   });
 });
