@@ -1,9 +1,7 @@
 import { execaCommand } from "execa";
+import type { VerificationResult } from "./types.js";
 
-export interface VerificationResult {
-  passed: boolean;
-  checks: Array<{ command: string; passed: boolean; output: string }>;
-}
+export type { VerificationResult } from "./types.js";
 
 export async function runVerification(cwd: string, commands: string[]): Promise<VerificationResult> {
   const checks: VerificationResult["checks"] = [];
