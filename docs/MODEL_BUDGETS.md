@@ -4,34 +4,55 @@
 
 The workflow routes each model-backed stage to a **budget class**, not directly to a provider/model.
 
-This keeps workflow semantics stable while concrete model bindings can change independently. It is also the intended foundation for an OpenCode harness, where each class may later map to OpenAI, Anthropic, Google, OpenRouter or local OpenAI-compatible models.
+This keeps workflow semantics stable while concrete model bindings can change independently. It is the intended bridge from today's Codex CLI harness to a future OpenCode harness where the same classes may map to OpenAI, Anthropic, Google, OpenRouter or local OpenAI-compatible models.
 
 Deterministic work should not use a model at all.
 
-## Current budget classes
+## Durable budget classes
 
-As of 2026-09-10 the default Codex binding is:
+```text
+economy
+balanced
+coding
+premium
+critical
+```
 
-| Budget class | Current binding | Reasoning | Intended use |
+The class describes how much intelligence/reasoning budget the workflow is allowed to spend. A harness decides how that class is implemented with models it actually supports.
+
+## Current Codex-harness binding
+
+The present system is built around Codex, so V1 uses a conservative model set that is appropriate for that harness:
+
+| Budget class | Current Codex binding | Reasoning | Intended use |
 | --- | --- | --- | --- |
-| `economy` | `gpt-5.6-luna` | low | High-volume, low-judgement verification tasks |
-| `balanced` | `gpt-5.6-terra` | medium | Planning/review where good judgement matters but premium reasoning is unnecessary |
+| `economy` | `gpt-5.3-codex` | low | Low-judgement model-backed verification |
+| `balanced` | `gpt-5.3-codex` | medium | Normal planning and independent review |
 | `coding` | `gpt-5.3-codex` | high | Normal implementation and remediation |
-| `premium` | `gpt-5.6-sol` | high | High-risk planning/implementation/review and security-sensitive work |
-| `critical` | `gpt-5.6-sol` | xhigh | High-risk adversarial security review / exceptional judgement gates |
+| `premium` | `gpt-5.6-sol` | high | High-risk judgement/implementation/review |
+| `critical` | `gpt-5.6-sol` | xhigh | High-risk adversarial security review and exceptional gates |
 
-These names are durable policy concepts. The concrete bindings are defaults, not durable product contracts.
+Using one coding-optimized model at different reasoning efforts for economy→coding keeps today's Codex setup simple and reliable. The budget classes still matter because reasoning effort changes compute/token usage, and premium work switches to the stronger general model.
 
-## Why these defaults
+OpenAI documents GPT-5.3-Codex as optimized for agentic coding with low/medium/high/xhigh reasoning. GPT-5.6 Sol is supported in current Codex releases and supports high/xhigh reasoning.
 
-OpenAI currently positions:
+## Target OpenCode starting binding
 
-- GPT-5.6 Luna for cost-sensitive, high-volume workloads.
-- GPT-5.6 Terra as the intelligence/cost balance tier.
-- GPT-5.3-Codex as a model optimized for agentic coding tasks.
-- GPT-5.6 Sol as the flagship model for complex professional work.
+When OpenCode is introduced, the first cost-optimized starting map should be:
 
-Current direct API text-token pricing at the time of this decision is approximately:
+| Budget class | Initial OpenCode candidate | Reasoning | Why |
+| --- | --- | --- | --- |
+| `economy` | GPT-5.6 Luna | low | Very cheap high-volume work |
+| `balanced` | GPT-5.6 Terra | medium | Better cost/intelligence balance for planning/review |
+| `coding` | GPT-5.3-Codex | high | Purpose-built coding default |
+| `premium` | GPT-5.6 Sol | high | Complex/high-risk work |
+| `critical` | GPT-5.6 Sol | xhigh | Maximum default review effort without automatically jumping to the most expensive catalog model |
+
+This is a **starting binding to evaluate**, not a promise that those exact models remain optimal. OpenCode's provider/model catalog and local/custom-provider support means these can be swapped independently.
+
+## Current price reference
+
+Direct OpenAI API text-token pricing at the time of this decision (2026-09-10) is approximately:
 
 | Model | Input / 1M | Output / 1M |
 | --- | ---: | ---: |
@@ -40,7 +61,7 @@ Current direct API text-token pricing at the time of this decision is approximat
 | GPT-5.3-Codex | $1.75 | $14.00 |
 | GPT-5.6 Sol | $4.00 | $20.00 |
 
-Pricing is deliberately **not encoded in runtime routing** because provider gateways and future model releases may price the same capability differently.
+Pricing is **not encoded in runtime routing**. Provider gateways, subscription-backed harnesses and future releases may price/limit the same capability differently.
 
 Sources:
 
@@ -62,7 +83,7 @@ Sources:
 | migration verification | `balanced` |
 | external-service verification | `economy` |
 
-The cheap classes are not used simply because a task is short. They are used where a reasoning mistake is comparatively inexpensive and deterministic evidence can catch failure.
+The cheap classes are not selected merely because a task is short. They are selected where a reasoning error is comparatively inexpensive and concrete execution evidence constrains the answer.
 
 ## Risk escalation
 
@@ -77,113 +98,92 @@ For `high` risk issues:
 - migration verification → `premium`
 - security review → `critical`
 
-Browser/external-service verification does not automatically escalate solely because issue risk is high. Those stages should primarily execute and report concrete checks; if the verification itself reveals a substantive security/correctness issue, the dedicated review/remediation path handles the expensive reasoning.
+Browser/external-service verification does not automatically escalate solely because issue risk is high. Those stages primarily execute checks and report evidence; substantive correctness/security judgement is handled by the expensive review/remediation stages.
 
-If `Owner decision first: Yes`, planning escalates to `premium` because the output directly shapes a durable owner decision.
+If `Owner decision first: Yes`, planning escalates to `premium` because its output directly shapes an owner decision.
 
 ## Why not use the flagship everywhere?
 
-Doing so would erase one of the main economic advantages of orchestration.
-
-A large share of the loop is deterministic or execution-heavy rather than judgement-heavy:
+A large share of the loop should cost **zero model tokens**:
 
 - backlog parsing
-- issue/dependency checks
+- dependency/open-PR checks
+- environment/tool pre-flight
 - Git operations
 - baseline test/build commands
 - state transitions
-- PR bookkeeping
+- issue/PR bookkeeping
 
-Those use **no model**.
-
-For model-backed stages, the cost policy spends on the places where a bad judgement is expensive: high-risk planning, implementation, architecture/security decisions and adversarial review.
+For model-backed stages, spend where a bad judgement is expensive: high-risk planning, implementation, durable decisions and adversarial review.
 
 ## Why GPT-5.3-Codex for normal implementation?
 
-Its current positioning is explicitly agentic coding, and its pricing is materially below Sol on input while remaining optimized for this workload. Normal implementation therefore gets a coding-specific model rather than a more expensive general reasoning model by default.
+Its current positioning is explicitly agentic coding. Normal implementation therefore gets a coding-specific model instead of automatically paying for a more expensive general reasoning model.
 
-High-risk implementation escalates to Sol because security/data/billing/infrastructure mistakes have a higher expected cost than the model-price difference.
+High-risk implementation escalates to Sol because mistakes involving security, durable data, billing or infrastructure have a higher expected cost than the incremental model spend.
 
 ## Why Sol xhigh rather than the most expensive available model for `critical`?
 
-The purpose of the budget policy is evidence-driven allocation, not prestige routing. `critical` means spend more reasoning effort on a strong model; it does not mean automatically select the most expensive model in the catalog.
-
-A future model should replace the critical binding only after repository-specific evals show a meaningful improvement on adversarial review or difficult decision tasks.
+The policy is evidence-driven, not prestige-driven. A newer/more expensive flagship should replace the critical binding only after repository-specific evals show that it catches materially more consequential defects or makes better owner-decision recommendations at acceptable cost/latency.
 
 ## Evaluation rule for changing bindings
 
-Do not change a binding because a benchmark, launch post or model ranking says a newer model is better.
+Do not change bindings based only on launch messaging or generic benchmarks.
 
-Use representative workflow evals, for example:
+Use representative workflow evals, including:
 
-- correctly identify whether an owner decision is truly required
+- correctly decide whether owner input is actually required
 - implement a bounded issue without scope creep
-- find seeded authorization/data bugs in an adversarial review
+- respect research/decision issues that explicitly defer production implementation
+- find seeded authorization/data bugs in adversarial review
 - distinguish BLOCKER/DEFECT from FOLLOW_UP
-- complete browser/migration verification without inventing evidence
-- maintain comparable or lower cost/latency
+- execute browser/migration verification without inventing evidence
+- maintain comparable or lower cost and latency
 
 Prefer the cheapest binding that consistently clears the quality threshold for its role.
 
 ## OpenCode integration contract
 
-The future OpenCode adapter should receive the same `ModelInvocationProfile` produced today:
+The future `OpenCodeHarness` receives the same profile that the Codex harness receives today:
 
 ```ts
 {
   budgetClass: "balanced",
-  model: "...optional binding...",
+  model: "...optional harness binding...",
   reasoningEffort: "medium"
 }
 ```
 
-The adapter then maps it to an OpenCode `provider/model` plus an available model variant/reasoning configuration.
+The adapter maps that profile to an available OpenCode `provider/model` and supported model variant/reasoning setting.
 
-OpenCode already supports per-run/per-agent model selection, provider-qualified model IDs, many cloud providers, Ollama/llama.cpp/local models and custom OpenAI-compatible providers. Therefore no workflow state or issue metadata should need to change when OpenCode is added.
+OpenCode supports provider-qualified model IDs, per-run/per-agent model selection, many cloud providers, Ollama, llama.cpp and custom OpenAI-compatible endpoints. Workflow states and issue metadata therefore do not need provider knowledge.
 
 References:
 
 - https://opencode.ai/docs/models
 - https://opencode.ai/docs/providers
 
-Example future bindings could be:
-
-```yaml
-modelPolicy:
-  budgets:
-    economy:
-      model: local/qwen-coder-small
-    balanced:
-      model: anthropic/strong-review-model
-    coding:
-      model: openai/coding-model
-    premium:
-      model: openai/reasoning-model
-```
-
-Those are configuration choices, not assumptions embedded into the workflow engine.
-
 ## Cross-model independence
 
-Once OpenCode is available, the first useful multi-provider experiment is **independent review**, not model roulette on every stage.
+The first useful OpenCode multi-provider experiment should be **independent review**, not model roulette on every stage.
 
 For example:
 
 ```text
-implementation → OpenAI coding model
+implementation → validated coding model
 independent review → different strong model family
 security review → strongest validated security/reasoning binding
 ```
 
-This may reduce correlated errors while keeping the workflow deterministic. It should be evaluated against the same review corpus before becoming the default.
+A different model family may reduce correlated mistakes, but it should only become the default if the review eval corpus shows a real gain.
 
 ## Local models
 
-Local inference should enter through a provider binding, not through a new workflow path.
+Local inference should enter through a budget binding, not through a second workflow path.
 
-Good early candidates are low-risk/economy roles where deterministic checks strongly constrain the result. Local models should not be promoted into high-risk implementation/security roles until they pass the same repository-specific evals as the cloud bindings.
+Good first candidates are economy/low-risk roles whose outputs are tightly constrained by deterministic evidence. Do not promote a local model into high-risk implementation or security review until it passes the same repository-specific evals as the cloud binding.
 
-The long-term architecture remains:
+The long-term architecture stays:
 
 ```text
 issue workflow requirements
@@ -192,7 +192,7 @@ workflow role + risk
         ↓
 model budget class
         ↓
-harness binding
+harness-specific binding
         ↓
 OpenCode provider/model
         ↓
