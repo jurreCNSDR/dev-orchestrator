@@ -1,0 +1,64 @@
+import { execaCommand } from "execa";
+import type { OrchestratorConfig } from "./config.js";
+import type { GitHubClient, GitHubIssue } from "./github.js";
+import { isRepositoryClean } from "./git.js";
+import type { IssueExecutionPolicy } from "./types.js";
+
+export interface PreflightResult {
+  passed: boolean;
+  blockers: string[];
+  evidence: string[];
+}
+
+export async function runPreflight(input: {
+  config: OrchestratorConfig;
+  github: GitHubClient;
+  issue: GitHubIssue;
+  policy: IssueExecutionPolicy;
+}): Promise<PreflightResult> {
+  const blockers: string[] = [];
+  const evidence: string[] = [];
+
+  if (input.issue.state !== "open") {
+    blockers.push(`Issue #${input.issue.number} is ${input.issue.state}, not open.`);
+  }
+
+  if (!(await isRepositoryClean(input.config.repositoryPath))) {
+    blockers.push("Target repository has uncommitted changes.");
+  } else {
+    evidence.push("Target repository working tree is clean.");
+  }
+
+  for (const dependency of input.policy.dependencies) {
+    const issue = await input.github.getIssue(dependency);
+    if (issue.state !== "closed") blockers.push(`Dependency #${dependency} is still ${issue.state}.`);
+    else evidence.push(`Dependency #${dependency} is closed.`);
+  }
+
+  const existingPr = await input.github.findOpenPullRequestForIssue(input.issue.number);
+  if (existingPr) {
+    blockers.push(`An open PR already appears to handle #${input.issue.number}: ${existingPr.url}`);
+  }
+
+  for (const variable of input.config.preflight.requiredEnv) {
+    if (!process.env[variable]) blockers.push(`Required environment variable ${variable} is missing.`);
+  }
+
+  for (const command of input.config.preflight.commands) {
+    try {
+      const result = await execaCommand(command, { cwd: input.config.repositoryPath, all: true });
+      evidence.push(`${command}: ${(result.all ?? "passed").trim().split(/\r?\n/)[0]}`);
+    } catch (error) {
+      const failed = error as { all?: string; shortMessage?: string };
+      blockers.push(`${command}: ${failed.all ?? failed.shortMessage ?? String(error)}`);
+    }
+  }
+
+  if (input.policy.requirements.productionCredentialsRequired) {
+    blockers.push(
+      "Workflow requirements declare production credentials are required. V1 never grants production credentials autonomously; owner action is required."
+    );
+  }
+
+  return { passed: blockers.length === 0, blockers, evidence };
+}
