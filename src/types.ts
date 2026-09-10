@@ -171,6 +171,8 @@ export interface RunState {
   policy: IssueExecutionPolicy;
   reviewCycle: number;
   baseSha?: string;
+  implementationSha?: string;
+  verificationSha?: string;
   reviewedSha?: string;
   finalSha?: string;
   plan?: PlanResult;
@@ -181,6 +183,7 @@ export interface RunState {
   ownerDecisions: OwnerDecisionRecord[];
   pendingDecision?: OwnerDecisionRequest;
   blockedReason?: string;
+  pullRequest?: { number: number; url: string };
   createdAt: string;
   updatedAt: string;
 }
