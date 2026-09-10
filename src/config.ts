@@ -22,7 +22,8 @@ const ConfigSchema = z.object({
   backlogPath: z.string().default("docs/BACKLOG.md"),
   changelogPath: z.string().default("docs/CHANGELOG.md"),
   baseBranch: z.string().default("main"),
-  maxReviewCycles: z.number().int().min(1).max(5).default(2),
+  maxReviewCycles: z.number().int().min(0).max(5).default(2),
+  maxVerificationRemediations: z.number().int().min(0).max(3).default(1),
   validation: z.array(z.string().min(1)).default([
     "pnpm lint",
     "pnpm typecheck",
