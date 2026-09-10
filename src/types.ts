@@ -1,13 +1,17 @@
 export type WorkflowState =
   | "IDLE"
   | "SELECTING"
+  | "PREFLIGHT"
   | "PLANNING"
   | "WAITING_FOR_OWNER"
   | "IMPLEMENTING"
   | "VERIFYING"
+  | "SPECIAL_VERIFYING"
   | "REVIEWING"
+  | "SECURITY_REVIEWING"
   | "FIXING"
   | "FINAL_VERIFY"
+  | "FINALIZING"
   | "READY_TO_MERGE"
   | "COMPLETED"
   | "BLOCKED"
@@ -21,18 +25,69 @@ export type OwnerDecisionCategory =
   | "data"
   | "billing"
   | "infrastructure"
+  | "scope"
+  | "environment"
   | "irreversible";
+
+export type DecisionDurability = "issue-only" | "durable";
+
+export interface OwnerDecisionRequest {
+  category: OwnerDecisionCategory;
+  question: string;
+  recommendation: string;
+  options?: string[];
+  durability: DecisionDurability;
+  recordIn?: string[];
+}
+
+export interface OwnerDecisionRecord extends OwnerDecisionRequest {
+  answer: string;
+  answeredAt: string;
+}
+
+export type WorkflowRequirementMode = "yes" | "no" | "conditional" | "unspecified";
+
+export interface WorkflowRequirements {
+  normalImplementationFlow: boolean;
+  ownerDecisionFirst: boolean;
+  freshIndependentReview: boolean;
+  adversarialSecurityReview: boolean;
+  browserVerification: WorkflowRequirementMode;
+  migrationVerification: WorkflowRequirementMode;
+  externalServiceVerification: WorkflowRequirementMode;
+  productionCredentialsRequired: boolean;
+  ownerMergeRequired: boolean;
+}
+
+export type IssueRisk = "low" | "normal" | "high";
+
+export interface IssueExecutionPolicy {
+  requirements: WorkflowRequirements;
+  risk: IssueRisk;
+  dependencies: number[];
+}
 
 export interface PlanResult {
   status: "READY" | "NEEDS_OWNER";
   plan: string[];
   affectedAreas: string[];
   risks: string[];
-  decision?: {
-    category: OwnerDecisionCategory;
-    question: string;
+  verificationPlan: string[];
+  decision?: OwnerDecisionRequest;
+}
+
+export type ExecutionStatus = "COMPLETED" | "NEEDS_OWNER" | "BLOCKED";
+
+export interface ExecutionResult {
+  status: ExecutionStatus;
+  summary: string;
+  validation: string[];
+  risks: string[];
+  decision?: OwnerDecisionRequest;
+  scopeChange?: {
+    reason: string;
+    requiredChange: string;
     recommendation: string;
-    options?: string[];
   };
 }
 
@@ -44,6 +99,7 @@ export interface ReviewFinding {
   evidence: string;
   requirement: string;
   suggestedFix?: string;
+  material?: boolean;
 }
 
 export interface ReviewResult {
@@ -51,10 +107,57 @@ export interface ReviewResult {
   findings: ReviewFinding[];
 }
 
-export interface ExecutionResult {
-  summary: string;
-  validation: string[];
-  risks: string[];
+export type ReviewKind = "independent" | "security";
+export type SpecialVerificationKind = "browser" | "migration" | "external-service";
+
+export interface SpecialVerificationResult {
+  kind: SpecialVerificationKind;
+  passed: boolean;
+  evidence: string[];
+  findings: ReviewFinding[];
+}
+
+export interface CommandCheck {
+  command: string;
+  passed: boolean;
+  output: string;
+}
+
+export interface VerificationResult {
+  passed: boolean;
+  checks: CommandCheck[];
+}
+
+export interface ReviewRecord {
+  kind: ReviewKind;
+  commitSha: string;
+  result: ReviewResult;
+  createdAt: string;
+}
+
+export interface SpecialVerificationRecord {
+  commitSha: string;
+  result: SpecialVerificationResult;
+  createdAt: string;
+}
+
+export type ModelRole =
+  | "plan"
+  | "implement"
+  | "remediate"
+  | "independent-review"
+  | "security-review"
+  | "browser-verification"
+  | "migration-verification"
+  | "external-service-verification";
+
+export type ModelBudgetClass = "economy" | "balanced" | "coding" | "premium" | "critical";
+export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface ModelInvocationProfile {
+  budgetClass: ModelBudgetClass;
+  model?: string;
+  reasoningEffort: ReasoningEffort;
 }
 
 export interface RunState {
@@ -65,8 +168,19 @@ export interface RunState {
   state: WorkflowState;
   branch: string;
   worktreePath?: string;
+  policy: IssueExecutionPolicy;
   reviewCycle: number;
-  ownerDecision?: string;
+  baseSha?: string;
+  reviewedSha?: string;
+  finalSha?: string;
+  plan?: PlanResult;
+  execution?: ExecutionResult;
+  verification?: VerificationResult;
+  reviews: ReviewRecord[];
+  specialVerifications: SpecialVerificationRecord[];
+  ownerDecisions: OwnerDecisionRecord[];
+  pendingDecision?: OwnerDecisionRequest;
+  blockedReason?: string;
   createdAt: string;
   updatedAt: string;
 }
