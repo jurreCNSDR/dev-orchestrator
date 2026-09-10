@@ -3,18 +3,60 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
 import { z } from "zod";
-import type { ExecutionResult, PlanResult, ReviewResult } from "./types.js";
+import type {
+  ExecutionResult,
+  ModelInvocationProfile,
+  PlanResult,
+  ReviewResult,
+  SpecialVerificationResult
+} from "./types.js";
+
+const DecisionSchema = z.object({
+  category: z.enum(["product", "architecture", "security", "data", "billing", "infrastructure", "scope", "environment", "irreversible"]),
+  question: z.string(),
+  recommendation: z.string(),
+  options: z.array(z.string()).optional(),
+  durability: z.enum(["issue-only", "durable"]),
+  recordIn: z.array(z.string()).optional()
+});
 
 const PlanSchema = z.object({
   status: z.enum(["READY", "NEEDS_OWNER"]),
   plan: z.array(z.string()),
   affectedAreas: z.array(z.string()),
   risks: z.array(z.string()),
-  decision: z.object({
-    category: z.enum(["product", "architecture", "security", "data", "billing", "infrastructure", "irreversible"]),
-    question: z.string(),
-    recommendation: z.string(),
-    options: z.array(z.string()).optional()
+  verificationPlan: z.array(z.string()),
+  decision: DecisionSchema.optional()
+}).superRefine((value, ctx) => {
+  if (value.status === "NEEDS_OWNER" && !value.decision) {
+    ctx.addIssue({ code: "custom", message: "NEEDS_OWNER requires decision" });
+  }
+});
+
+const FindingSchema = z.object({
+  severity: z.enum(["BLOCKER", "DEFECT", "FOLLOW_UP"]),
+  title: z.string(),
+  evidence: z.string(),
+  requirement: z.string(),
+  suggestedFix: z.string().optional(),
+  material: z.boolean().optional()
+});
+
+const ReviewSchema = z.object({
+  verdict: z.enum(["PASS", "FAIL"]),
+  findings: z.array(FindingSchema)
+});
+
+const ExecutionSchema = z.object({
+  status: z.enum(["COMPLETED", "NEEDS_OWNER", "BLOCKED"]),
+  summary: z.string(),
+  validation: z.array(z.string()),
+  risks: z.array(z.string()),
+  decision: DecisionSchema.optional(),
+  scopeChange: z.object({
+    reason: z.string(),
+    requiredChange: z.string(),
+    recommendation: z.string()
   }).optional()
 }).superRefine((value, ctx) => {
   if (value.status === "NEEDS_OWNER" && !value.decision) {
@@ -22,79 +64,67 @@ const PlanSchema = z.object({
   }
 });
 
-const ReviewSchema = z.object({
-  verdict: z.enum(["PASS", "FAIL"]),
-  findings: z.array(z.object({
-    severity: z.enum(["BLOCKER", "DEFECT", "FOLLOW_UP"]),
-    title: z.string(),
-    evidence: z.string(),
-    requirement: z.string(),
-    suggestedFix: z.string().optional()
-  }))
-});
-
-const ExecutionSchema = z.object({
-  summary: z.string(),
-  validation: z.array(z.string()),
-  risks: z.array(z.string())
+const SpecialVerificationSchema = z.object({
+  kind: z.enum(["browser", "migration", "external-service"]),
+  passed: z.boolean(),
+  evidence: z.array(z.string()),
+  findings: z.array(FindingSchema)
 });
 
 type Schema = z.ZodTypeAny;
 type SandboxMode = "read-only" | "workspace-write";
 
-type JsonSchema = Record<string, unknown>;
-
 export interface CodingHarness {
-  plan(cwd: string, prompt: string): Promise<PlanResult>;
-  implement(cwd: string, prompt: string): Promise<ExecutionResult>;
-  review(cwd: string, prompt: string): Promise<ReviewResult>;
-  remediate(cwd: string, prompt: string): Promise<ExecutionResult>;
+  plan(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<PlanResult>;
+  implement(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<ExecutionResult>;
+  review(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<ReviewResult>;
+  remediate(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<ExecutionResult>;
+  verify(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<SpecialVerificationResult>;
 }
 
 export class CodexCliHarness implements CodingHarness {
-  async plan(cwd: string, prompt: string): Promise<PlanResult> {
-    return this.runStructured(cwd, prompt, PlanSchema, planJsonSchema, "read-only") as Promise<PlanResult>;
+  async plan(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<PlanResult> {
+    return this.runStructured(cwd, prompt, PlanSchema, "read-only", profile) as Promise<PlanResult>;
   }
 
-  async implement(cwd: string, prompt: string): Promise<ExecutionResult> {
-    return this.runStructured(cwd, prompt, ExecutionSchema, executionJsonSchema, "workspace-write") as Promise<ExecutionResult>;
+  async implement(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<ExecutionResult> {
+    return this.runStructured(cwd, prompt, ExecutionSchema, "workspace-write", profile) as Promise<ExecutionResult>;
   }
 
-  async review(cwd: string, prompt: string): Promise<ReviewResult> {
-    return this.runStructured(cwd, prompt, ReviewSchema, reviewJsonSchema, "read-only") as Promise<ReviewResult>;
+  async review(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<ReviewResult> {
+    return this.runStructured(cwd, prompt, ReviewSchema, "read-only", profile) as Promise<ReviewResult>;
   }
 
-  async remediate(cwd: string, prompt: string): Promise<ExecutionResult> {
-    return this.runStructured(cwd, prompt, ExecutionSchema, executionJsonSchema, "workspace-write") as Promise<ExecutionResult>;
+  async remediate(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<ExecutionResult> {
+    return this.runStructured(cwd, prompt, ExecutionSchema, "workspace-write", profile) as Promise<ExecutionResult>;
+  }
+
+  async verify(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<SpecialVerificationResult> {
+    // Browser/migration tooling may need to write caches or test artifacts. The
+    // orchestrator checks the tracked diff after verification and never authorizes
+    // the verifier to change implementation scope.
+    return this.runStructured(cwd, prompt, SpecialVerificationSchema, "workspace-write", profile) as Promise<SpecialVerificationResult>;
   }
 
   private async runStructured(
     cwd: string,
     prompt: string,
     schema: Schema,
-    outputSchema: JsonSchema,
-    sandbox: SandboxMode
+    sandbox: SandboxMode,
+    profile: ModelInvocationProfile
   ): Promise<unknown> {
     const dir = await mkdtemp(join(tmpdir(), "dev-orchestrator-"));
     const schemaPath = join(dir, "schema.json");
     const outputPath = join(dir, "output.json");
 
     try {
-      await writeFile(schemaPath, JSON.stringify(outputSchema), "utf8");
-      await execa(
-        "codex",
-        [
-          "exec",
-          "--sandbox",
-          sandbox,
-          "--output-schema",
-          schemaPath,
-          "--output-last-message",
-          outputPath,
-          prompt
-        ],
-        { cwd, stdio: "inherit" }
-      );
+      await writeFile(schemaPath, JSON.stringify(outputEnvelopeSchema), "utf8");
+      const args = ["exec", "--sandbox", sandbox];
+      if (profile.model) args.push("--model", profile.model);
+      args.push("-c", `model_reasoning_effort=\"${profile.reasoningEffort}\"`);
+      args.push("--output-schema", schemaPath, "--output-last-message", outputPath, prompt);
+
+      await execa("codex", args, { cwd, stdio: "inherit" });
       const raw = await readFile(outputPath, "utf8");
       return schema.parse(JSON.parse(raw));
     } finally {
@@ -103,65 +133,10 @@ export class CodexCliHarness implements CodingHarness {
   }
 }
 
-const stringArray = { type: "array", items: { type: "string" } };
-
-const planJsonSchema: JsonSchema = {
+// Codex enforces a JSON object envelope; Zod remains the authoritative runtime
+// validator for each workflow stage. This keeps V1 independent of a schema
+// conversion package while still rejecting malformed stage outputs.
+const outputEnvelopeSchema = {
   type: "object",
-  additionalProperties: false,
-  required: ["status", "plan", "affectedAreas", "risks"],
-  properties: {
-    status: { type: "string", enum: ["READY", "NEEDS_OWNER"] },
-    plan: stringArray,
-    affectedAreas: stringArray,
-    risks: stringArray,
-    decision: {
-      type: "object",
-      additionalProperties: false,
-      required: ["category", "question", "recommendation"],
-      properties: {
-        category: {
-          type: "string",
-          enum: ["product", "architecture", "security", "data", "billing", "infrastructure", "irreversible"]
-        },
-        question: { type: "string" },
-        recommendation: { type: "string" },
-        options: stringArray
-      }
-    }
-  }
-};
-
-const executionJsonSchema: JsonSchema = {
-  type: "object",
-  additionalProperties: false,
-  required: ["summary", "validation", "risks"],
-  properties: {
-    summary: { type: "string" },
-    validation: stringArray,
-    risks: stringArray
-  }
-};
-
-const reviewJsonSchema: JsonSchema = {
-  type: "object",
-  additionalProperties: false,
-  required: ["verdict", "findings"],
-  properties: {
-    verdict: { type: "string", enum: ["PASS", "FAIL"] },
-    findings: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["severity", "title", "evidence", "requirement"],
-        properties: {
-          severity: { type: "string", enum: ["BLOCKER", "DEFECT", "FOLLOW_UP"] },
-          title: { type: "string" },
-          evidence: { type: "string" },
-          requirement: { type: "string" },
-          suggestedFix: { type: "string" }
-        }
-      }
-    }
-  }
+  additionalProperties: true
 };
