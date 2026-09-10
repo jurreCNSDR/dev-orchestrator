@@ -1,5 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { assertPublicHistoryClean } from "./public-history.js";
 import type { ExecutionResult, ReviewFinding, WorkflowRequirements } from "./types.js";
 import type { VerificationResult } from "./verify.js";
 
@@ -59,6 +60,8 @@ export async function insertChangelogEntry(input: {
     ""
   ].join("\n");
 
+  assertPublicHistoryClean([entry]);
+
   const firstDatedHeading = markdown.search(/^## \d{4}-\d{2}-\d{2} — /m);
   if (firstDatedHeading < 0) {
     await writeFile(path, `${markdown.trimEnd()}\n\n${entry}`, "utf8");
@@ -91,7 +94,7 @@ export function buildPullRequestBody(input: {
     `- External-service verification: ${input.workflowRequirements.externalServiceVerification}`
   ].join("\n");
 
-  return [
+  const body = [
     `Closes #${input.issueNumber}`,
     "",
     "## Summary",
@@ -108,4 +111,7 @@ export function buildPullRequestBody(input: {
     followUps.length ? `\nMaterial follow-up outside this issue:\n${followUps.map((finding) => `- ${finding.title}`).join("\n")}` : "",
     ""
   ].join("\n");
+
+  assertPublicHistoryClean([body]);
+  return body;
 }
