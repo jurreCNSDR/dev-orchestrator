@@ -1,0 +1,10 @@
+repository: jurreCNSDR/roi-calculator
+repositoryPath: /absolute/path/to/roi-calculator
+backlogPath: docs/BACKLOG.md
+baseBranch: main
+maxReviewCycles: 2
+validation:
+  - pnpm lint
+  - pnpm typecheck
+  - pnpm test
+  - pnpm build
