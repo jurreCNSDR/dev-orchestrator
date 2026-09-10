@@ -35,7 +35,7 @@ plan
   ├─ known/new material owner decision → GitHub phone gate
   └─ ordinary reversible choices → continue automatically
   ↓
-implement in isolated worktree
+normal implementation OR accepted research/decision recording flow
   ↓
 baseline deterministic verification
   ↓
@@ -109,7 +109,7 @@ Reply from the repository-owner account in GitHub mobile:
 /decision <your answer>
 ```
 
-Only repository-owner decision comments are accepted. The runner continues automatically when `--watch` is active.
+Only repository-owner decision comments are accepted. Replies are anchored to the latest owner-decision request so a process restart does not lose an answer already sent from the phone.
 
 If the process was stopped:
 
@@ -135,21 +135,21 @@ premium
 critical
 ```
 
-Current Codex defaults:
+Current **Codex-harness** defaults are conservative and use models verified for the present coding workflow:
 
-| Role/class | Current default |
+| Budget | Current Codex binding |
 | --- | --- |
-| economy | GPT-5.6 Luna / low |
-| balanced | GPT-5.6 Terra / medium |
+| economy | GPT-5.3-Codex / low |
+| balanced | GPT-5.3-Codex / medium |
 | coding | GPT-5.3-Codex / high |
 | premium | GPT-5.6 Sol / high |
 | critical | GPT-5.6 Sol / xhigh |
 
 High-risk issues deterministically escalate judgement-heavy stages. Deterministic backlog/Git/GitHub/test/state operations use no model.
 
-This abstraction is the basis for later OpenCode support: an `OpenCodeHarness` can map the same budget classes to provider-qualified cloud or local models without changing workflow semantics.
+This abstraction is the basis for later OpenCode support. Under OpenCode, the same policy can bind economy/balanced to cheaper GPT-5.6 Luna/Terra or validated local models, while independent review can use a different provider/model family. None of that changes issue routing or the state machine.
 
-See `docs/MODEL_BUDGETS.md` for the decision and rationale.
+See `docs/MODEL_BUDGETS.md` for the complete decision and target OpenCode mapping.
 
 ## Safety and scope boundaries
 
@@ -160,9 +160,12 @@ V1 intentionally does **not**:
 - autonomously use production credentials
 - silently broaden issue scope
 - allow reviewers to turn suggestions into current-issue scope
+- automatically create backlog work from reviewer suggestions
 - run multiple repositories concurrently
 - provide a custom dashboard
 - use OpenCode/local inference yet
+
+Material reviewer follow-ups are preserved in the PR/changelog for later triage rather than automatically creating issues. This avoids letting a reviewer grow the backlog without owner/product prioritization.
 
 A successful run ends at `READY_TO_MERGE`. The pull request contains `Closes #<issue>` so the target issue closes when the owner merges.
 
