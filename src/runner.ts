@@ -1,3 +1,4 @@
+import { access } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { OrchestratorConfig } from "./config.js";
@@ -5,11 +6,37 @@ import { getNextBacklogItem } from "./backlog.js";
 import { GitHubClient, type GitHubIssue } from "./github.js";
 import { CodexCliHarness, type CodingHarness } from "./harness.js";
 import { StateStore } from "./state.js";
-import { commitAll, createIssueWorktree, diffAgainstBase, pushBranch } from "./git.js";
-import { runVerification, type VerificationResult } from "./verify.js";
-import { implementPrompt, planPrompt, remediationPrompt, reviewPrompt } from "./prompts.js";
+import {
+  changedFilesBetween,
+  commitAll,
+  createIssueWorktree,
+  diffAgainstBase,
+  headSha,
+  isRepositoryClean,
+  pushBranch
+} from "./git.js";
+import { runVerification } from "./verify.js";
+import {
+  implementPrompt,
+  planPrompt,
+  remediationPrompt,
+  reviewPrompt,
+  specialVerificationPrompt
+} from "./prompts.js";
 import { buildPullRequestBody, insertChangelogEntry, markBacklogComplete } from "./finalize.js";
-import type { ReviewFinding, RunState } from "./types.js";
+import { parseIssueExecutionPolicy } from "./workflow-requirements.js";
+import { resolveModelProfile } from "./model-policy.js";
+import { runPreflight } from "./preflight.js";
+import type {
+  ExecutionResult,
+  ModelRole,
+  OwnerDecisionRequest,
+  ReviewFinding,
+  ReviewKind,
+  RunState,
+  SpecialVerificationKind,
+  WorkflowRequirementMode
+} from "./types.js";
 
 export interface RunnerOptions {
   watch?: boolean;
@@ -36,92 +63,138 @@ export class WorkflowRunner {
 
   async runNext(options: RunnerOptions = {}): Promise<void> {
     const existing = await this.stateStore.load();
-    if (existing && !isTerminal(existing.state)) {
+    if (existing && !isFinished(existing.state)) {
       throw new Error(`Active run already exists for #${existing.issueNumber} (${existing.state}). Use resume.`);
     }
 
     const item = await getNextBacklogItem(this.config.repositoryPath, this.config.backlogPath);
     const issue = await this.github.getIssue(item.issueNumber);
-    if (issue.state !== "open") {
-      throw new Error(`Backlog points to #${issue.number}, but that issue is ${issue.state}. Reconcile the backlog first.`);
-    }
-
+    const policy = parseIssueExecutionPolicy(issue.body);
     const now = new Date().toISOString();
     let state: RunState = {
       repository: this.config.repository,
       repositoryPath: this.config.repositoryPath,
       issueNumber: issue.number,
       issueTitle: issue.title,
-      state: "PLANNING",
+      state: "PREFLIGHT",
       branch: branchName(issue.number, issue.title),
+      policy,
       reviewCycle: 0,
+      verificationRemediationCycle: 0,
+      reviews: [],
+      specialVerifications: [],
+      ownerDecisions: [],
       createdAt: now,
       updatedAt: now
     };
     await this.stateStore.save(state);
 
-    const plan = await this.harness.plan(
-      this.config.repositoryPath,
-      planPrompt(issue.number, issue.title, issue.body)
-    );
-
-    if (plan.status === "NEEDS_OWNER") {
-      const decision = plan.decision!;
-      state = await this.stateStore.transition(state, "WAITING_FOR_OWNER");
-      await this.github.comment(
-        issue.number,
-        [
-          "## Owner decision required",
-          "",
-          `**Category:** ${decision.category}`,
-          "",
-          decision.question,
-          "",
-          `**Recommended:** ${decision.recommendation}`,
-          decision.options?.length ? `\n**Options:**\n${decision.options.map((option) => `- ${option}`).join("\n")}` : "",
-          "",
-          "Reply from GitHub with `/decision <your answer>` to continue the workflow."
-        ].filter(Boolean).join("\n")
-      );
-
-      if (!options.watch) {
-        console.log(`Waiting for owner input on issue #${issue.number}. Reply on GitHub, then run resume.`);
-        return;
-      }
-
-      const ownerDecision = await this.waitForDecision(state, options.pollSeconds ?? 30);
-      state = { ...state, ownerDecision, updatedAt: new Date().toISOString() };
-      await this.stateStore.save(state);
+    const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy });
+    if (!preflight.passed) {
+      await this.block(state, issue, `Pre-flight failed:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
+      return;
     }
 
-    await this.executeFromImplementation(state, issue);
+    state = await this.stateStore.transition(state, "PLANNING");
+    await this.planAndContinue(state, issue, options);
   }
 
   async resume(options: RunnerOptions = {}): Promise<void> {
     let state = await this.stateStore.load();
     if (!state) throw new Error("No saved workflow run exists.");
-    if (isTerminal(state.state)) throw new Error(`Run #${state.issueNumber} is already ${state.state}.`);
+    if (isFinished(state.state)) throw new Error(`Run #${state.issueNumber} is already ${state.state}.`);
 
     const issue = await this.github.getIssue(state.issueNumber);
+    state = { ...state, policy: parseIssueExecutionPolicy(issue.body), updatedAt: new Date().toISOString() };
+    await this.stateStore.save(state);
+
+    if (state.state === "BLOCKED") {
+      const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy: state.policy });
+      if (!preflight.passed) {
+        await this.block(state, issue, `Pre-flight still fails:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
+        return;
+      }
+      state = { ...state, blockedReason: undefined, updatedAt: new Date().toISOString() };
+      await this.stateStore.save(state);
+    }
 
     if (state.state === "WAITING_FOR_OWNER") {
-      const decision = await this.github.latestDecision(issue.number, state.updatedAt);
-      if (!decision) {
-        if (!options.watch) throw new Error("No `/decision ...` reply found on the issue yet.");
-        const ownerDecision = await this.waitForDecision(state, options.pollSeconds ?? 30);
-        state = { ...state, ownerDecision, updatedAt: new Date().toISOString() };
+      const answer = await this.github.latestDecision(issue.number, state.updatedAt);
+      if (!answer) {
+        if (!options.watch) throw new Error("No owner `/decision ...` reply found on the issue yet.");
+        const waited = await this.waitForDecision(state, options.pollSeconds ?? 30);
+        state = await this.recordOwnerDecision(state, waited);
       } else {
-        state = { ...state, ownerDecision: decision, updatedAt: new Date().toISOString() };
+        state = await this.recordOwnerDecision(state, answer);
       }
-      await this.stateStore.save(state);
-      await this.executeFromImplementation(state, issue);
+    }
+
+    if (!state.plan) {
+      state = await this.stateStore.transition(state, "PLANNING");
+      await this.planAndContinue(state, issue, options);
       return;
     }
 
-    throw new Error(`Automatic resume from ${state.state} is not implemented yet; inspect the run before retrying.`);
+    await this.continueWorkflow(state, issue, options);
   }
 
-  private async executeFromImplementation(state: RunState, issue: GitHubIssue): Promise<void> {
+  private async planAndContinue(state: RunState, issue: GitHubIssue, options: RunnerOptions): Promise<void> {
+    const plan = await this.harness.plan(
+      this.config.repositoryPath,
+      planPrompt({
+        issueNumber: issue.number,
+        issueTitle: issue.title,
+        issueBody: issue.body,
+        policy: state.policy
+      }),
+      this.profile("plan", state)
+    );
+
+    state = { ...state, plan, updatedAt: new Date().toISOString() };
+    await this.stateStore.save(state);
+
+    if (state.policy.requirements.ownerDecisionFirst && plan.status !== "NEEDS_OWNER") {
+      await this.block(state, issue, "Workflow requirements demand an owner decision first, but planning did not produce that decision.");
+      return;
+    }
+
+    if (plan.status === "NEEDS_OWNER") {
+      const gated = await this.requestOwnerDecision(state, issue, plan.decision!, options);
+      if (!gated) return;
+      state = gated;
+    }
+
+    await this.continueWorkflow(state, issue, options);
+  }
+
+  private async continueWorkflow(state: RunState, issue: GitHubIssue, options: RunnerOptions): Promise<void> {
+    state = await this.ensureWorktree(state, issue);
+    if (state.state === "BLOCKED") return;
+
+    if (state.pendingRemediationFindings?.length) {
+      const remediated = await this.completePendingRemediation(state, issue, options);
+      if (!remediated) return;
+      state = remediated;
+    }
+
+    if (!state.implementationSha) {
+      const implemented = await this.completeImplementation(state, issue, options);
+      if (!implemented) return;
+      state = implemented;
+    }
+
+    const specialVerified = await this.completeSpecialVerification(state, issue, options);
+    if (!specialVerified) return;
+    state = specialVerified;
+
+    const reviewed = await this.completeReviews(state, issue, options);
+    if (!reviewed) return;
+    state = reviewed;
+
+    await this.finalize(state, issue);
+  }
+
+  private async ensureWorktree(state: RunState, issue: GitHubIssue): Promise<RunState> {
     const worktreePath = state.worktreePath ?? join(
       dirname(this.config.repositoryPath),
       ".dev-orchestrator-worktrees",
@@ -129,134 +202,457 @@ export class WorkflowRunner {
     );
 
     if (!state.worktreePath) {
-      await createIssueWorktree({
-        repositoryPath: this.config.repositoryPath,
-        baseBranch: this.config.baseBranch,
-        branch: state.branch,
-        worktreePath
-      });
       state = { ...state, worktreePath, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     }
 
-    state = await this.stateStore.transition(state, "IMPLEMENTING");
-    let execution = await this.harness.implement(
-      worktreePath,
-      implementPrompt({
+    if (!(await pathExists(worktreePath))) {
+      if (state.baseSha) {
+        return this.block(state, issue, `Saved worktree no longer exists: ${worktreePath}`);
+      }
+      try {
+        await createIssueWorktree({
+          repositoryPath: this.config.repositoryPath,
+          baseBranch: this.config.baseBranch,
+          branch: state.branch,
+          worktreePath
+        });
+      } catch (error) {
+        return this.block(state, issue, `Could not create isolated worktree: ${errorMessage(error)}`);
+      }
+    }
+
+    if (!state.baseSha) {
+      state = { ...state, baseSha: await headSha(worktreePath), updatedAt: new Date().toISOString() };
+      await this.stateStore.save(state);
+    }
+    return state;
+  }
+
+  private async completeImplementation(
+    state: RunState,
+    issue: GitHubIssue,
+    options: RunnerOptions
+  ): Promise<RunState | null> {
+    const cwd = state.worktreePath!;
+
+    if (!state.execution || state.execution.status !== "COMPLETED") {
+      const knownOwnerStop = state.execution?.status === "NEEDS_OWNER";
+      if (!knownOwnerStop && state.state === "IMPLEMENTING" && !(await isRepositoryClean(cwd))) {
+        await this.block(
+          state,
+          issue,
+          "The previous implementation process ended with uncommitted changes but no completed structured result. Refusing to guess whether the partial write is safe to resume."
+        );
+        return null;
+      }
+
+      state = await this.stateStore.transition(state, "IMPLEMENTING");
+      const execution = await this.harness.implement(
+        cwd,
+        implementPrompt({
+          issueNumber: issue.number,
+          issueTitle: issue.title,
+          issueBody: issue.body,
+          policy: state.policy,
+          plan: state.plan!,
+          ownerDecisions: state.ownerDecisions
+        }),
+        this.profile("implement", state)
+      );
+      state = { ...state, execution, updatedAt: new Date().toISOString() };
+      await this.stateStore.save(state);
+
+      if (execution.status === "BLOCKED") {
+        await this.block(state, issue, execution.summary || execution.risks.join("; "));
+        return null;
+      }
+      if (execution.status === "NEEDS_OWNER") {
+        const gated = await this.requestOwnerDecision(state, issue, execution.decision!, options);
+        if (!gated) return null;
+        state = gated;
+        return this.completeImplementation(state, issue, options);
+      }
+    }
+
+    state = await this.stateStore.transition(state, "VERIFYING");
+    let verification = await runVerification(cwd, this.config.validation);
+    state = { ...state, verification, updatedAt: new Date().toISOString() };
+    await this.stateStore.save(state);
+
+    while (!verification.passed) {
+      if (state.verificationRemediationCycle >= this.config.maxVerificationRemediations) {
+        await this.block(state, issue, "Configured deterministic verification still fails after the verification remediation budget was exhausted.");
+        return null;
+      }
+      state = {
+        ...state,
+        verificationRemediationCycle: state.verificationRemediationCycle + 1,
+        pendingRemediationSource: "verification",
+        pendingRemediationFindings: verificationFailures(verification),
+        updatedAt: new Date().toISOString()
+      };
+      await this.stateStore.save(state);
+      const remediated = await this.completePendingRemediation(state, issue, options);
+      if (!remediated) return null;
+      state = remediated;
+      verification = state.verification!;
+    }
+
+    if (!state.implementationSha) {
+      const sha = await commitAll(cwd, `Implement #${issue.number}: ${issue.title}`);
+      state = {
+        ...state,
+        implementationSha: sha,
+        verificationSha: sha,
+        updatedAt: new Date().toISOString()
+      };
+      await this.stateStore.save(state);
+    }
+    return state;
+  }
+
+  private async completePendingRemediation(
+    state: RunState,
+    issue: GitHubIssue,
+    options: RunnerOptions
+  ): Promise<RunState | null> {
+    const findings = state.pendingRemediationFindings;
+    if (!findings?.length) return state;
+    const cwd = state.worktreePath!;
+
+    state = await this.stateStore.transition(state, "FIXING");
+    const result = await this.harness.remediate(
+      cwd,
+      remediationPrompt({
         issueNumber: issue.number,
         issueTitle: issue.title,
         issueBody: issue.body,
-        ownerDecision: state.ownerDecision
-      })
+        policy: state.policy,
+        ownerDecisions: state.ownerDecisions,
+        findings
+      }),
+      this.profile("remediate", state)
     );
 
+    if (result.status === "BLOCKED") {
+      await this.block(state, issue, result.summary || result.risks.join("; "));
+      return null;
+    }
+    if (result.status === "NEEDS_OWNER") {
+      const gated = await this.requestOwnerDecision(state, issue, result.decision!, options);
+      if (!gated) return null;
+      return this.completePendingRemediation(gated, issue, options);
+    }
+
     state = await this.stateStore.transition(state, "VERIFYING");
-    let verification = await runVerification(worktreePath, this.config.validation);
+    const verification = await runVerification(cwd, this.config.validation);
+    state = { ...state, verification, updatedAt: new Date().toISOString() };
+    await this.stateStore.save(state);
     if (!verification.passed) {
-      state = await this.stateStore.transition(state, "FIXING");
-      const synthetic = verificationFailures(verification);
-      execution = await this.harness.remediate(
-        worktreePath,
-        remediationPrompt({
-          issueNumber: issue.number,
-          issueTitle: issue.title,
-          issueBody: issue.body,
-          findings: synthetic
-        })
-      );
-      verification = await runVerification(worktreePath, this.config.validation);
-      if (!verification.passed) {
-        await this.block(state, issue, "Configured verification still fails after one remediation attempt.");
-        return;
-      }
+      await this.block(state, issue, "Deterministic verification failed after remediation.");
+      return null;
     }
 
-    let finalFindings: ReviewFinding[] = [];
+    const sha = await commitAll(cwd, `Address #${issue.number} review and verification findings`);
+    state = {
+      ...state,
+      implementationSha: sha,
+      verificationSha: sha,
+      pendingRemediationFindings: undefined,
+      pendingRemediationSource: undefined,
+      updatedAt: new Date().toISOString()
+    };
+    await this.stateStore.save(state);
+    return state;
+  }
+
+  private async completeSpecialVerification(
+    state: RunState,
+    issue: GitHubIssue,
+    options: RunnerOptions
+  ): Promise<RunState | null> {
+    const cwd = state.worktreePath!;
+
     while (true) {
-      state = await this.stateStore.transition(state, "REVIEWING");
-      const diff = await diffAgainstBase(worktreePath, this.config.baseBranch);
-      const review = await this.harness.review(
-        worktreePath,
-        reviewPrompt({
-          issueNumber: issue.number,
-          issueTitle: issue.title,
-          issueBody: issue.body,
-          diff,
-          validation: verification.checks.map((check) => `${check.command}: ${check.passed ? "passed" : "failed"}`)
-        })
-      );
-      finalFindings = review.findings;
-      const actionable = review.findings.filter((finding) => finding.severity !== "FOLLOW_UP");
+      const sha = await headSha(cwd);
+      const changedFiles = await changedFilesBetween(cwd, `origin/${this.config.baseBranch}`, sha);
+      const kinds = requiredSpecialVerifications(state, issue, changedFiles);
+      const failures: ReviewFinding[] = [];
 
-      if (review.verdict === "PASS" && actionable.length === 0) break;
-      if (state.reviewCycle >= this.config.maxReviewCycles) {
-        await this.block(state, issue, `Independent review still has ${actionable.length} actionable finding(s) after the configured remediation limit.`);
-        return;
+      for (const kind of kinds) {
+        const existing = state.specialVerifications.find(
+          (record) => record.commitSha === sha && record.result.kind === kind && record.result.passed
+        );
+        if (existing) continue;
+
+        state = await this.stateStore.transition(state, "SPECIAL_VERIFYING");
+        const result = await this.harness.verify(
+          cwd,
+          specialVerificationPrompt({
+            kind,
+            issueNumber: issue.number,
+            issueTitle: issue.title,
+            issueBody: issue.body,
+            policy: state.policy,
+            plannedVerification: state.plan?.verificationPlan ?? []
+          }),
+          this.profile(modelRoleForVerification(kind), state)
+        );
+
+        if (!(await isRepositoryClean(cwd))) {
+          await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
+          return null;
+        }
+
+        state = {
+          ...state,
+          specialVerifications: [
+            ...state.specialVerifications,
+            { commitSha: sha, result, createdAt: new Date().toISOString() }
+          ],
+          updatedAt: new Date().toISOString()
+        };
+        await this.stateStore.save(state);
+        if (!result.passed) failures.push(...result.findings.filter((finding) => finding.severity !== "FOLLOW_UP"));
       }
 
-      state = { ...state, reviewCycle: state.reviewCycle + 1, updatedAt: new Date().toISOString() };
+      if (!failures.length) {
+        const failedWithoutActionable = kinds.some((kind) =>
+          state.specialVerifications.some(
+            (record) => record.commitSha === sha && record.result.kind === kind && !record.result.passed
+          )
+        );
+        if (failedWithoutActionable) {
+          await this.block(state, issue, "Required special verification failed without an actionable in-scope finding; owner/environment attention is required.");
+          return null;
+        }
+        return state;
+      }
+
+      if (state.verificationRemediationCycle >= this.config.maxVerificationRemediations) {
+        await this.block(state, issue, "Required special verification still fails after the verification remediation budget was exhausted.");
+        return null;
+      }
+
+      state = {
+        ...state,
+        verificationRemediationCycle: state.verificationRemediationCycle + 1,
+        pendingRemediationSource: "verification",
+        pendingRemediationFindings: failures,
+        updatedAt: new Date().toISOString()
+      };
       await this.stateStore.save(state);
-      state = await this.stateStore.transition(state, "FIXING");
-      execution = await this.harness.remediate(
-        worktreePath,
-        remediationPrompt({
-          issueNumber: issue.number,
-          issueTitle: issue.title,
-          issueBody: issue.body,
-          findings: actionable
-        })
-      );
-      verification = await runVerification(worktreePath, this.config.validation);
-      if (!verification.passed) {
-        await this.block(state, issue, "Verification failed after review remediation.");
-        return;
-      }
+      const remediated = await this.completePendingRemediation(state, issue, options);
+      if (!remediated) return null;
+      state = remediated;
+    }
+  }
+
+  private async completeReviews(
+    state: RunState,
+    issue: GitHubIssue,
+    options: RunnerOptions
+  ): Promise<RunState | null> {
+    const kinds: ReviewKind[] = [];
+    if (state.policy.requirements.freshIndependentReview) kinds.push("independent");
+    if (state.policy.requirements.adversarialSecurityReview) kinds.push("security");
+    if (!kinds.length) {
+      state = { ...state, reviewedSha: await headSha(state.worktreePath!), updatedAt: new Date().toISOString() };
+      await this.stateStore.save(state);
+      return state;
     }
 
+    while (true) {
+      const cwd = state.worktreePath!;
+      const sha = await headSha(cwd);
+      const diff = await diffAgainstBase(cwd, this.config.baseBranch);
+      const actionable: ReviewFinding[] = [];
+
+      for (const kind of kinds) {
+        const existing = state.reviews.find(
+          (record) => record.commitSha === sha && record.kind === kind && record.result.verdict === "PASS"
+        );
+        if (existing) continue;
+
+        state = await this.stateStore.transition(state, kind === "security" ? "SECURITY_REVIEWING" : "REVIEWING");
+        const review = await this.harness.review(
+          cwd,
+          reviewPrompt({
+            kind,
+            issueNumber: issue.number,
+            issueTitle: issue.title,
+            issueBody: issue.body,
+            policy: state.policy,
+            diff,
+            validation: state.verification?.checks.map((check) => `${check.command}: ${check.passed ? "passed" : "failed"}`) ?? []
+          }),
+          this.profile(kind === "security" ? "security-review" : "independent-review", state)
+        );
+
+        if (!(await isRepositoryClean(cwd))) {
+          await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
+          return null;
+        }
+
+        const record = { kind, commitSha: sha, result: review, createdAt: new Date().toISOString() };
+        state = { ...state, reviews: [...state.reviews, record], updatedAt: new Date().toISOString() };
+        await this.stateStore.save(state);
+        const current = review.findings.filter((finding) => finding.severity !== "FOLLOW_UP");
+        if (review.verdict === "FAIL" && !current.length) {
+          await this.block(state, issue, `${kind} review returned FAIL without an actionable BLOCKER/DEFECT finding.`);
+          return null;
+        }
+        actionable.push(...current);
+      }
+
+      if (!actionable.length) {
+        state = { ...state, reviewedSha: sha, updatedAt: new Date().toISOString() };
+        await this.stateStore.save(state);
+        return state;
+      }
+
+      if (state.reviewCycle >= this.config.maxReviewCycles) {
+        await this.block(state, issue, `Required review still has ${actionable.length} actionable finding(s) after the review remediation budget was exhausted.`);
+        return null;
+      }
+
+      state = {
+        ...state,
+        reviewCycle: state.reviewCycle + 1,
+        pendingRemediationSource: "review",
+        pendingRemediationFindings: actionable,
+        updatedAt: new Date().toISOString()
+      };
+      await this.stateStore.save(state);
+      const remediated = await this.completePendingRemediation(state, issue, options);
+      if (!remediated) return null;
+      state = remediated;
+
+      const specialVerified = await this.completeSpecialVerification(state, issue, options);
+      if (!specialVerified) return null;
+      state = specialVerified;
+    }
+  }
+
+  private async finalize(state: RunState, issue: GitHubIssue): Promise<void> {
+    const cwd = state.worktreePath!;
     state = await this.stateStore.transition(state, "FINAL_VERIFY");
-    verification = await runVerification(worktreePath, this.config.validation);
+    const verification = await runVerification(cwd, this.config.validation);
+    state = { ...state, verification, updatedAt: new Date().toISOString() };
+    await this.stateStore.save(state);
     if (!verification.passed) {
-      await this.block(state, issue, "Final deterministic verification failed.");
+      await this.block(state, issue, "Final deterministic verification failed. The reviewed commit is no longer eligible for publication.");
       return;
     }
 
-    await markBacklogComplete(worktreePath, this.config.backlogPath, issue.number);
+    state = await this.stateStore.transition(state, "FINALIZING");
+    const currentSha = await headSha(cwd);
+    if (state.reviewedSha !== currentSha) {
+      await this.block(state, issue, "The worktree HEAD changed after the required review boundary. Refusing to finalize unreviewed implementation code.");
+      return;
+    }
+
+    const findings = currentFindings(state, currentSha);
+    await markBacklogComplete(cwd, this.config.backlogPath, issue.number);
     await insertChangelogEntry({
-      repositoryPath: worktreePath,
-      changelogPath: "docs/CHANGELOG.md",
+      repositoryPath: cwd,
+      changelogPath: this.config.changelogPath,
       repository: this.config.repository,
       issueNumber: issue.number,
       issueTitle: issue.title,
-      execution,
+      execution: state.execution!,
       verification,
       reviewCycle: state.reviewCycle,
-      findings: finalFindings
+      findings,
+      reviewsRequired: state.policy.requirements.freshIndependentReview || state.policy.requirements.adversarialSecurityReview
     });
 
-    await commitAll(worktreePath, `Resolve #${issue.number}: ${issue.title}`);
-    await pushBranch(worktreePath, state.branch);
+    const finalSha = await commitAll(cwd, `Finalize #${issue.number}: ${issue.title}`);
+    const finalizationFiles = await changedFilesBetween(cwd, currentSha, finalSha);
+    const allowed = new Set([this.config.backlogPath, this.config.changelogPath]);
+    const unexpected = finalizationFiles.filter((file) => !allowed.has(file));
+    if (unexpected.length) {
+      await this.block(state, issue, `Finalization changed files outside the allowed project records: ${unexpected.join(", ")}`);
+      return;
+    }
 
-    const pr = await this.github.createPullRequest({
+    state = { ...state, finalSha, updatedAt: new Date().toISOString() };
+    await this.stateStore.save(state);
+    await pushBranch(cwd, state.branch);
+
+    const existingPr = await this.github.findOpenPullRequestForIssue(issue.number);
+    const pr = existingPr ?? await this.github.createPullRequest({
       title: issue.title,
       head: state.branch,
       base: this.config.baseBranch,
       body: buildPullRequestBody({
         issueNumber: issue.number,
-        execution,
+        execution: state.execution!,
         verification,
-        findings: finalFindings
+        findings,
+        workflowRequirements: state.policy.requirements
       })
     });
 
+    state = { ...state, pullRequest: pr, updatedAt: new Date().toISOString() };
     state = await this.stateStore.transition(state, "READY_TO_MERGE");
     await this.github.comment(
       issue.number,
-      `Implementation is complete, configured verification passes, and independent review has no unresolved in-scope defects. PR #${pr.number} is ready for owner review and merge: ${pr.url}`
+      `Implementation is complete and the required workflow gates pass. PR #${pr.number} is ready for owner review and merge: ${pr.url}`
     );
   }
 
+  private async requestOwnerDecision(
+    state: RunState,
+    issue: GitHubIssue,
+    decision: OwnerDecisionRequest,
+    options: RunnerOptions
+  ): Promise<RunState | null> {
+    state = { ...state, pendingDecision: decision, updatedAt: new Date().toISOString() };
+    state = await this.stateStore.transition(state, "WAITING_FOR_OWNER");
+    await this.github.comment(
+      issue.number,
+      [
+        "## Owner decision required",
+        "",
+        `**Category:** ${decision.category}`,
+        `**Durability:** ${decision.durability}`,
+        "",
+        decision.question,
+        "",
+        `**Recommended:** ${decision.recommendation}`,
+        decision.options?.length ? `\n**Options:**\n${decision.options.map((option) => `- ${option}`).join("\n")}` : "",
+        decision.recordIn?.length ? `\nIf accepted as durable, record in: ${decision.recordIn.join(", ")}` : "",
+        "",
+        "Reply from the repository-owner account with `/decision <your answer>` to continue."
+      ].filter(Boolean).join("\n")
+    );
+
+    if (!options.watch) return null;
+    const answer = await this.waitForDecision(state, options.pollSeconds ?? 30);
+    return this.recordOwnerDecision(state, answer);
+  }
+
+  private async recordOwnerDecision(state: RunState, answer: string): Promise<RunState> {
+    if (!state.pendingDecision) throw new Error("Cannot record owner answer without a pending decision request.");
+    const decision = {
+      ...state.pendingDecision,
+      answer,
+      answeredAt: new Date().toISOString()
+    };
+    const updated: RunState = {
+      ...state,
+      ownerDecisions: [...state.ownerDecisions, decision],
+      pendingDecision: undefined,
+      updatedAt: new Date().toISOString()
+    };
+    await this.stateStore.save(updated);
+    return updated;
+  }
+
   private async waitForDecision(state: RunState, pollSeconds: number): Promise<string> {
-    console.log(`Waiting for /decision reply on issue #${state.issueNumber}...`);
+    console.log(`Waiting for repository-owner /decision reply on issue #${state.issueNumber}...`);
     while (true) {
       const decision = await this.github.latestDecision(state.issueNumber, state.updatedAt);
       if (decision) return decision;
@@ -264,9 +660,16 @@ export class WorkflowRunner {
     }
   }
 
-  private async block(state: RunState, issue: GitHubIssue, reason: string): Promise<void> {
-    await this.stateStore.transition(state, "BLOCKED");
-    await this.github.comment(issue.number, `## Workflow blocked\n\n${reason}\n\nOwner attention is required before continuing.`);
+  private async block(state: RunState, issue: GitHubIssue, reason: string): Promise<RunState> {
+    let blocked = await this.stateStore.transition(state, "BLOCKED");
+    blocked = { ...blocked, blockedReason: reason, updatedAt: new Date().toISOString() };
+    await this.stateStore.save(blocked);
+    await this.github.comment(issue.number, `## Workflow blocked\n\n${reason}\n\nResolve the blocker, then run \`resume\`.`);
+    return blocked;
+  }
+
+  private profile(role: ModelRole, state: RunState) {
+    return resolveModelProfile(role, state.policy, this.config.modelPolicy);
   }
 }
 
@@ -279,8 +682,8 @@ function branchName(issueNumber: number, title: string): string {
   return `issue/${issueNumber}-${slug}`;
 }
 
-function verificationFailures(result: VerificationResult): ReviewFinding[] {
-  return result.checks
+function verificationFailures(result: RunState["verification"]): ReviewFinding[] {
+  return (result?.checks ?? [])
     .filter((check) => !check.passed)
     .map((check) => ({
       severity: "BLOCKER" as const,
@@ -290,6 +693,63 @@ function verificationFailures(result: VerificationResult): ReviewFinding[] {
     }));
 }
 
-function isTerminal(state: RunState["state"]): boolean {
-  return ["READY_TO_MERGE", "COMPLETED", "BLOCKED", "FAILED", "CANCELLED"].includes(state);
+function requiredSpecialVerifications(
+  state: RunState,
+  issue: GitHubIssue,
+  changedFiles: string[]
+): SpecialVerificationKind[] {
+  const result: SpecialVerificationKind[] = [];
+  if (shouldVerify(state.policy.requirements.browserVerification, "browser", issue.body, changedFiles)) result.push("browser");
+  if (shouldVerify(state.policy.requirements.migrationVerification, "migration", issue.body, changedFiles)) result.push("migration");
+  if (shouldVerify(state.policy.requirements.externalServiceVerification, "external-service", issue.body, changedFiles)) result.push("external-service");
+  return result;
+}
+
+function shouldVerify(
+  mode: WorkflowRequirementMode,
+  kind: SpecialVerificationKind,
+  issueBody: string,
+  changedFiles: string[]
+): boolean {
+  if (mode === "yes") return true;
+  if (mode === "no" || mode === "unspecified") return false;
+
+  if (kind === "migration") {
+    return changedFiles.some((file) => /(^|\/)(migrations?|drizzle)(\/|$)|\.sql$/i.test(file));
+  }
+  if (kind === "browser") {
+    return changedFiles.some((file) => /\.(tsx|jsx|css|scss)$/i.test(file) || /(^|\/)(app|pages|components)(\/|$)/i.test(file));
+  }
+  return /\b(provider|integration|webhook|external service|api)\b/i.test(issueBody) &&
+    changedFiles.some((file) => /provider|adapter|integration|webhook|client/i.test(file));
+}
+
+function modelRoleForVerification(kind: SpecialVerificationKind): ModelRole {
+  if (kind === "browser") return "browser-verification";
+  if (kind === "migration") return "migration-verification";
+  return "external-service-verification";
+}
+
+function currentFindings(state: RunState, sha: string): ReviewFinding[] {
+  return [
+    ...state.reviews.filter((record) => record.commitSha === sha).flatMap((record) => record.result.findings),
+    ...state.specialVerifications.filter((record) => record.commitSha === sha).flatMap((record) => record.result.findings)
+  ];
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isFinished(state: RunState["state"]): boolean {
+  return ["READY_TO_MERGE", "COMPLETED", "FAILED", "CANCELLED"].includes(state);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
