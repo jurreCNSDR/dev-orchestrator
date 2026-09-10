@@ -89,7 +89,7 @@ The cheap classes are not selected merely because a task is short. They are sele
 
 Issue risk is parsed from the GitHub issue.
 
-For `high` risk issues:
+For a `high`-risk **normal implementation** issue:
 
 - planning → `premium`
 - implementation → `premium`
@@ -97,6 +97,17 @@ For `high` risk issues:
 - independent review → `premium`
 - migration verification → `premium`
 - security review → `critical`
+
+For a `high`-risk **research/decision** issue (`Normal implementation flow: No`):
+
+- planning → `premium`
+- post-decision ADR/docs/proof writing → stays `coding`
+- remediation of those recording obligations → stays `coding`
+- independent review → `premium`
+- migration verification, if somehow explicitly required → `premium`
+- security review → `critical`
+
+The expensive judgement is spent before the owner decision and in independent/adversarial review. Once the owner has approved the decision, merely recording that accepted decision should not pay the premium tier again.
 
 Browser/external-service verification does not automatically escalate solely because issue risk is high. Those stages primarily execute checks and report evidence; substantive correctness/security judgement is handled by the expensive review/remediation stages.
 
@@ -120,7 +131,7 @@ For model-backed stages, spend where a bad judgement is expensive: high-risk pla
 
 Its current positioning is explicitly agentic coding. Normal implementation therefore gets a coding-specific model instead of automatically paying for a more expensive general reasoning model.
 
-High-risk implementation escalates to Sol because mistakes involving security, durable data, billing or infrastructure have a higher expected cost than the incremental model spend.
+High-risk feature implementation escalates to Sol because mistakes involving security, durable data, billing or infrastructure have a higher expected cost than the incremental model spend.
 
 ## Why Sol xhigh rather than the most expensive available model for `critical`?
 
