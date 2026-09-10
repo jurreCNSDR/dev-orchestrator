@@ -27,7 +27,20 @@ describe("model policy", () => {
     });
   });
 
-  it("escalates high-risk implementation and security review deterministically", () => {
+  it("uses lower reasoning effort for economy and balanced Codex roles", () => {
+    expect(resolveModelProfile("browser-verification", normalPolicy)).toMatchObject({
+      budgetClass: "economy",
+      model: "gpt-5.3-codex",
+      reasoningEffort: "low"
+    });
+    expect(resolveModelProfile("plan", normalPolicy)).toMatchObject({
+      budgetClass: "balanced",
+      model: "gpt-5.3-codex",
+      reasoningEffort: "medium"
+    });
+  });
+
+  it("escalates high-risk feature implementation and security review deterministically", () => {
     const highRisk = {
       ...normalPolicy,
       risk: "high" as const,
@@ -40,6 +53,24 @@ describe("model policy", () => {
       model: "gpt-5.6-sol",
       reasoningEffort: "xhigh"
     });
+  });
+
+  it("spends premium on a high-risk decision but not again to record the approved decision", () => {
+    const decisionPolicy: IssueExecutionPolicy = {
+      ...normalPolicy,
+      risk: "high",
+      requirements: {
+        ...normalPolicy.requirements,
+        normalImplementationFlow: false,
+        ownerDecisionFirst: true,
+        adversarialSecurityReview: true
+      }
+    };
+
+    expect(resolveModelProfile("plan", decisionPolicy).budgetClass).toBe("premium");
+    expect(resolveModelProfile("implement", decisionPolicy).budgetClass).toBe("coding");
+    expect(resolveModelProfile("independent-review", decisionPolicy).budgetClass).toBe("premium");
+    expect(resolveModelProfile("security-review", decisionPolicy).budgetClass).toBe("critical");
   });
 
   it("allows harness bindings to be replaced without changing routing", () => {
