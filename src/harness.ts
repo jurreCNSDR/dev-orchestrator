@@ -40,6 +40,7 @@ const ExecutionSchema = z.object({
 });
 
 type Schema = z.ZodTypeAny;
+type SandboxMode = "read-only" | "workspace-write";
 
 export interface CodingHarness {
   plan(cwd: string, prompt: string): Promise<PlanResult>;
@@ -50,31 +51,45 @@ export interface CodingHarness {
 
 export class CodexCliHarness implements CodingHarness {
   async plan(cwd: string, prompt: string): Promise<PlanResult> {
-    return this.runStructured(cwd, prompt, PlanSchema) as Promise<PlanResult>;
+    return this.runStructured(cwd, prompt, PlanSchema, "read-only") as Promise<PlanResult>;
   }
 
   async implement(cwd: string, prompt: string): Promise<ExecutionResult> {
-    return this.runStructured(cwd, prompt, ExecutionSchema) as Promise<ExecutionResult>;
+    return this.runStructured(cwd, prompt, ExecutionSchema, "workspace-write") as Promise<ExecutionResult>;
   }
 
   async review(cwd: string, prompt: string): Promise<ReviewResult> {
-    return this.runStructured(cwd, prompt, ReviewSchema) as Promise<ReviewResult>;
+    return this.runStructured(cwd, prompt, ReviewSchema, "read-only") as Promise<ReviewResult>;
   }
 
   async remediate(cwd: string, prompt: string): Promise<ExecutionResult> {
-    return this.runStructured(cwd, prompt, ExecutionSchema) as Promise<ExecutionResult>;
+    return this.runStructured(cwd, prompt, ExecutionSchema, "workspace-write") as Promise<ExecutionResult>;
   }
 
-  private async runStructured(cwd: string, prompt: string, schema: Schema): Promise<unknown> {
+  private async runStructured(
+    cwd: string,
+    prompt: string,
+    schema: Schema,
+    sandbox: SandboxMode
+  ): Promise<unknown> {
     const dir = await mkdtemp(join(tmpdir(), "dev-orchestrator-"));
     const schemaPath = join(dir, "schema.json");
     const outputPath = join(dir, "output.json");
 
     try {
-      await writeFile(schemaPath, JSON.stringify(zodToJsonSchema(schema)), "utf8");
+      await writeFile(schemaPath, JSON.stringify(outputEnvelopeSchema), "utf8");
       await execa(
         "codex",
-        ["exec", "--output-schema", schemaPath, "--output-last-message", outputPath, prompt],
+        [
+          "exec",
+          "--sandbox",
+          sandbox,
+          "--output-schema",
+          schemaPath,
+          "--output-last-message",
+          outputPath,
+          prompt
+        ],
         { cwd, stdio: "inherit" }
       );
       const raw = await readFile(outputPath, "utf8");
@@ -85,10 +100,10 @@ export class CodexCliHarness implements CodingHarness {
   }
 }
 
-// Deliberately tiny converter for the schemas used by this project. Replace with a
-// dedicated dependency only if the schema surface grows.
-function zodToJsonSchema(_schema: Schema): object {
-  // Codex output-schema accepts standard JSON Schema. For V1 we keep the output
-  // envelope permissive here and enforce the real contract with Zod after execution.
-  return { type: "object", additionalProperties: true };
-}
+// Codex enforces a JSON object envelope; Zod below remains the authoritative runtime
+// validator for each workflow stage. This avoids coupling the orchestration contract to
+// a schema-conversion package while the V1 surface is still small.
+const outputEnvelopeSchema = {
+  type: "object",
+  additionalProperties: true
+};
