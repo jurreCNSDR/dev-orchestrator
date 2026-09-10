@@ -27,13 +27,13 @@ const DEFAULT_ROLE_BUDGETS: Record<ModelRole, ModelBudgetClass> = {
   "external-service-verification": "economy"
 };
 
-// These are deliberately current, replaceable bindings. The workflow routes to a
-// budget class; a harness/provider adapter is responsible for mapping the class to
-// a concrete model. OpenCode can therefore use different providers without changing
-// workflow semantics.
+// These are the current Codex-harness defaults. Budget classes are the durable
+// policy; model IDs are replaceable harness bindings. OpenCode can later bind the
+// same economy/balanced classes to cheaper models such as Luna/Terra or local
+// models without changing workflow semantics.
 const DEFAULT_BUDGETS: Record<ModelBudgetClass, Required<ModelBudgetBinding>> = {
-  economy: { model: "gpt-5.6-luna", reasoningEffort: "low" },
-  balanced: { model: "gpt-5.6-terra", reasoningEffort: "medium" },
+  economy: { model: "gpt-5.3-codex", reasoningEffort: "low" },
+  balanced: { model: "gpt-5.3-codex", reasoningEffort: "medium" },
   coding: { model: "gpt-5.3-codex", reasoningEffort: "high" },
   premium: { model: "gpt-5.6-sol", reasoningEffort: "high" },
   critical: { model: "gpt-5.6-sol", reasoningEffort: "xhigh" }
