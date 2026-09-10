@@ -54,12 +54,26 @@ export class GitHubClient {
     });
 
     const candidates = comments
+      .filter((comment) => comment.user?.login === this.owner)
       .filter((comment) => !sinceIso || new Date(comment.created_at) > new Date(sinceIso))
       .map((comment) => (comment.body ?? "").trim())
       .filter((body) => body.toLowerCase().startsWith("/decision "));
 
     if (!candidates.length) return null;
     return candidates.at(-1)!.slice("/decision ".length).trim() || null;
+  }
+
+  async findOpenPullRequestForIssue(issueNumber: number): Promise<{ number: number; url: string } | null> {
+    const pulls = await this.octokit.paginate(this.octokit.pulls.list, {
+      owner: this.owner,
+      repo: this.repo,
+      state: "open",
+      per_page: 100
+    });
+    const issuePattern = new RegExp(`(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${issueNumber}\\b`, "i");
+    const branchPrefix = `issue/${issueNumber}-`;
+    const match = pulls.find((pull) => pull.head.ref.startsWith(branchPrefix) || issuePattern.test(pull.body ?? ""));
+    return match ? { number: match.number, url: match.html_url } : null;
   }
 
   async createPullRequest(input: {
