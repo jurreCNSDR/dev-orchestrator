@@ -53,9 +53,18 @@ export class GitHubClient {
       per_page: 100
     });
 
+    // Anchor replies to the latest owner-authored decision request. This is more
+    // robust than relying only on local state timestamps: a process may refresh
+    // local metadata after the owner already replied from their phone.
+    const latestRequest = comments
+      .filter((comment) => comment.user?.login === this.owner)
+      .filter((comment) => (comment.body ?? "").trim().toLowerCase().startsWith("## owner decision required"))
+      .at(-1);
+    const threshold = latestRequest?.created_at ?? sinceIso;
+
     const candidates = comments
       .filter((comment) => comment.user?.login === this.owner)
-      .filter((comment) => !sinceIso || new Date(comment.created_at) > new Date(sinceIso))
+      .filter((comment) => !threshold || new Date(comment.created_at) > new Date(threshold))
       .map((comment) => (comment.body ?? "").trim())
       .filter((body) => body.toLowerCase().startsWith("/decision "));
 
