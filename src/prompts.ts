@@ -13,6 +13,10 @@ export function planPrompt(input: {
   issueBody: string;
   policy: IssueExecutionPolicy;
 }): string {
+  const flowInstruction = input.policy.requirements.normalImplementationFlow
+    ? "This is a normal implementation flow."
+    : "This is NOT a normal implementation flow. Treat it as a research/decision issue: investigate the options and decision evidence first; after owner approval, only the issue's explicit documentation/ADR/proof obligations become writable work. Do not turn the decision issue into production feature implementation.";
+
   return `Plan GitHub issue #${input.issueNumber}: ${input.issueTitle}.
 
 Read AGENTS.md, relevant durable repository docs (including accepted/open decisions), current code and tests before proposing work.
@@ -20,6 +24,8 @@ Read AGENTS.md, relevant durable repository docs (including accepted/open decisi
 Issue contract:\n${input.issueBody}
 
 Parsed workflow policy (authoritative routing metadata):\n${JSON.stringify(input.policy, null, 2)}
+
+${flowInstruction}
 
 Return JSON only matching the requested schema.
 
@@ -42,6 +48,10 @@ export function implementPrompt(input: {
   plan: PlanResult;
   ownerDecisions: OwnerDecisionRecord[];
 }): string {
+  const flowInstruction = input.policy.requirements.normalImplementationFlow
+    ? "Execute the bounded implementation required by the issue."
+    : "This is a research/decision flow, not a normal feature build. The research/decision itself happened during planning/owner approval. Now write only the accepted decision, required ADR/durable-doc changes, proof/research tests, or other explicit post-decision acceptance criteria. Do NOT implement the production feature that the decision is meant to guide unless the issue explicitly requires that implementation.";
+
   return `Implement GitHub issue #${input.issueNumber}: ${input.issueTitle}.
 
 Read AGENTS.md and the relevant repository docs/code. Stay strictly inside the issue contract.
@@ -54,10 +64,12 @@ Approved plan:\n${JSON.stringify(input.plan.plan, null, 2)}
 
 Owner decisions that are authoritative for this run:\n${JSON.stringify(input.ownerDecisions, null, 2)}
 
-Work through research → implementation → focused tests → self-verification.
+${flowInstruction}
+
+Work through the issue's authorized writable obligations → focused tests/proofs → self-verification.
 
 Important gates:
-- Return COMPLETED only when implementation is ready for deterministic verification.
+- Return COMPLETED only when the authorized work is ready for deterministic verification.
 - If you discover a material owner-level decision that was not known during planning, stop before making that decision and return NEEDS_OWNER with one concrete question and recommendation.
 - If satisfying the issue requires a material scope change, do not silently broaden the issue. Return NEEDS_OWNER with category=scope and describe the required change.
 - If an external prerequisite prevents progress, return BLOCKED and explain it in summary/risks rather than pretending completion.
@@ -80,12 +92,16 @@ export function reviewPrompt(input: {
   const focus = input.kind === "security"
     ? `This is the required adversarial security review. Follow the actual trust boundaries and attack surfaces touched by the diff. Prioritize authentication/authorization confusion, tenant isolation, secret/PII exposure, untrusted external inputs, state-transition integrity, public/private boundaries and failure behavior where relevant.`
     : `This is the fresh independent implementation review. Verify the issue contract against actual code and behavior, not the implementer's narrative.`;
+  const flowInstruction = input.policy.requirements.normalImplementationFlow
+    ? "Judge the bounded implementation against the issue."
+    : "This is a research/decision issue. In addition to correctness, verify that the change records the approved decision and required proof/docs without leaking into the production implementation that the issue explicitly deferred.";
 
   return `Perform a fresh ${input.kind} review of GitHub issue #${input.issueNumber}: ${input.issueTitle}.
 
 Read AGENTS.md and relevant durable docs/code. Assume the implementation may be wrong. Do not edit files.
 
 ${focus}
+${flowInstruction}
 
 Issue contract:\n${input.issueBody}
 
@@ -116,6 +132,10 @@ export function remediationPrompt(input: {
   findings: ReviewFinding[];
 }): string {
   const authorized = input.findings.filter((finding) => finding.severity !== "FOLLOW_UP");
+  const flowInstruction = input.policy.requirements.normalImplementationFlow
+    ? "Keep the fix within the current implementation scope."
+    : "This remains a research/decision issue. Remediation may correct the accepted ADR/docs/proof obligations but must not implement the deferred production feature.";
+
   return `Remediate only the authorized findings for GitHub issue #${input.issueNumber}: ${input.issueTitle}.
 
 Issue contract:\n${input.issueBody}
@@ -125,6 +145,8 @@ Workflow policy:\n${JSON.stringify(input.policy, null, 2)}
 Owner decisions:\n${JSON.stringify(input.ownerDecisions, null, 2)}
 
 Authorized findings:\n${JSON.stringify(authorized, null, 2)}
+
+${flowInstruction}
 
 Fix only BLOCKER/DEFECT findings. Do not implement FOLLOW_UP suggestions or adjacent scope. If remediation itself reveals a material new owner decision or scope expansion, return NEEDS_OWNER instead of silently deciding. Re-run focused verification. Do not commit, push, open/close issues, create PRs, or merge.
 
