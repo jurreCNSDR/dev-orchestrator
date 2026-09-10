@@ -46,13 +46,16 @@ export function resolveModelProfile(
 ): ModelInvocationProfile {
   let budgetClass = config.roleBudgets?.[role] ?? DEFAULT_ROLE_BUDGETS[role];
 
-  // Risk escalation is deterministic. High-risk work is allowed to spend more on
-  // the stages where judgement errors are most expensive, while mechanical
-  // verification stays cheap.
+  // Spend premium budget where a high-risk judgement mistake is expensive. A
+  // research/decision issue still gets premium planning/review, but once the owner
+  // has decided, merely recording the accepted ADR/docs/proof obligations does not
+  // need to re-pay the premium implementation tier.
   if (issuePolicy.risk === "high") {
-    if (["plan", "implement", "remediate", "independent-review", "migration-verification"].includes(role)) {
-      budgetClass = "premium";
-    }
+    const judgementHeavy = ["plan", "independent-review", "migration-verification"].includes(role);
+    const highRiskFeatureWrite = issuePolicy.requirements.normalImplementationFlow &&
+      ["implement", "remediate"].includes(role);
+
+    if (judgementHeavy || highRiskFeatureWrite) budgetClass = "premium";
     if (role === "security-review") budgetClass = "critical";
   }
 
