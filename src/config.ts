@@ -3,10 +3,24 @@ import { resolve } from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
 
+const ReasoningEffort = z.enum(["none", "low", "medium", "high", "xhigh", "max"]);
+const BudgetClass = z.enum(["economy", "balanced", "coding", "premium", "critical"]);
+const ModelRole = z.enum([
+  "plan",
+  "implement",
+  "remediate",
+  "independent-review",
+  "security-review",
+  "browser-verification",
+  "migration-verification",
+  "external-service-verification"
+]);
+
 const ConfigSchema = z.object({
   repository: z.string().min(3),
   repositoryPath: z.string().min(1),
   backlogPath: z.string().default("docs/BACKLOG.md"),
+  changelogPath: z.string().default("docs/CHANGELOG.md"),
   baseBranch: z.string().default("main"),
   maxReviewCycles: z.number().int().min(1).max(5).default(2),
   validation: z.array(z.string().min(1)).default([
@@ -14,7 +28,21 @@ const ConfigSchema = z.object({
     "pnpm typecheck",
     "pnpm test",
     "pnpm build"
-  ])
+  ]),
+  preflight: z.object({
+    requiredEnv: z.array(z.string().min(1)).default(["GITHUB_TOKEN"]),
+    commands: z.array(z.string().min(1)).default(["git --version", "codex --version"])
+  }).default({ requiredEnv: ["GITHUB_TOKEN"], commands: ["git --version", "codex --version"] }),
+  modelPolicy: z.object({
+    roleBudgets: z.record(ModelRole, BudgetClass).optional(),
+    budgets: z.record(
+      BudgetClass,
+      z.object({
+        model: z.string().min(1).optional(),
+        reasoningEffort: ReasoningEffort.optional()
+      })
+    ).optional()
+  }).default({})
 });
 
 export type OrchestratorConfig = z.infer<typeof ConfigSchema>;
