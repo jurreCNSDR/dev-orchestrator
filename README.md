@@ -1,8 +1,106 @@
 # Dev Orchestrator
 
-A small, issue-driven development workflow runner for solo-founder repositories.
+A small, issue-driven development workflow controller for solo-founder repositories.
 
-The current implementation uses **Codex as the coding harness** and GitHub as the mobile control surface. The orchestrator owns workflow state, human decision gates, verification/review routing, model budgets and publication boundaries. A coding harness does not decide when its own work is complete or publish directly to `main`.
+The current implementation uses **Codex as the first coding harness** and GitHub as the mobile control surface. The orchestrator owns workflow state, human decision gates, verification/review routing, model budgets and publication boundaries. A coding harness does not decide when its own work is complete or publish directly to `main`.
+
+The long-term design is **standalone core + thin native integrations** for Codex, Claude Code and OpenCode. The core remains harness-independent so it can run overnight, persist state, switch providers/models and later use local inference without being coupled to one coding product.
+
+## Getting started
+
+### 1. Prerequisites
+
+Install:
+
+- Node.js 20+
+- `pnpm`
+- `git`
+- Codex CLI, authenticated
+- GitHub CLI (`gh`) or another way to provide `GITHUB_TOKEN`
+
+Clone both the orchestrator and the target repository on the same machine:
+
+```bash
+git clone git@github.com:jurreCNSDR/dev-orchestrator.git
+git clone git@github.com:jurreCNSDR/roi-calculator.git
+```
+
+### 2. Install the orchestrator
+
+```bash
+cd dev-orchestrator
+pnpm install
+cp workflow.example.yml workflow.yml
+```
+
+### 3. Configure the target repository
+
+Edit `workflow.yml` and point `repositoryPath` to the **absolute local path** of the target repository:
+
+```yaml
+repository: jurreCNSDR/roi-calculator
+repositoryPath: /Users/you/code/roi-calculator
+backlogPath: docs/BACKLOG.md
+changelogPath: docs/CHANGELOG.md
+baseBranch: main
+```
+
+The checked-in `workflow.example.yml` contains the complete configuration, including verification retry budgets and model-budget bindings.
+
+### 4. Provide GitHub access
+
+If GitHub CLI is already authenticated:
+
+```bash
+export GITHUB_TOKEN="$(gh auth token)"
+```
+
+Do not commit tokens or place them in `workflow.yml`.
+
+### 5. Prepare the target repository
+
+The target repository should be on an up-to-date, clean base branch:
+
+```bash
+cd /Users/you/code/roi-calculator
+git checkout main
+git pull
+git status
+```
+
+Then return to `dev-orchestrator`.
+
+### 6. Inspect current state
+
+```bash
+pnpm dev -- status
+```
+
+A fresh installation should report that no saved workflow run exists.
+
+### 7. Run the next issue
+
+```bash
+pnpm dev -- run --watch
+```
+
+The orchestrator reads the next executable backlog issue, parses its workflow requirements, creates an isolated worktree, plans, implements, verifies and reviews it. It only stops for owner input when the issue contract or a newly discovered material decision requires it.
+
+When owner judgement is required, reply on the target GitHub issue from the repository-owner account:
+
+```text
+/decision <your answer>
+```
+
+With `--watch`, the workflow resumes automatically.
+
+If the process was stopped:
+
+```bash
+pnpm dev -- resume --watch
+```
+
+A successful run ends at `READY_TO_MERGE` with a merge-ready pull request. V1 does not merge or deploy automatically.
 
 ## Core idea
 
@@ -63,66 +161,6 @@ push issue branch + create/reuse merge-ready PR
 
 The owner is interrupted only for a material product/architecture/security/data/billing/infrastructure/scope/irreversible decision, a production boundary, or a blocker the bounded workflow cannot resolve safely.
 
-## Requirements
-
-- Node.js 20+
-- `pnpm`
-- `git`
-- Codex CLI installed and authenticated
-- a locally cloned target repository
-- a GitHub token with access to the target repository (`GITHUB_TOKEN`)
-
-If GitHub CLI is already authenticated, a convenient local shell setup is:
-
-```bash
-export GITHUB_TOKEN="$(gh auth token)"
-```
-
-Do not commit tokens or put them into workflow configuration.
-
-## Setup
-
-```bash
-git clone https://github.com/jurreCNSDR/dev-orchestrator.git
-cd dev-orchestrator
-pnpm install
-cp workflow.example.yml workflow.yml
-```
-
-Edit `workflow.yml` so `repositoryPath` points to the absolute path of the locally cloned target repository.
-
-The checked-in `workflow.example.yml` contains the complete current configuration, including verification retry budgets and model-budget bindings.
-
-## Phone workflow
-
-Start the next issue and stay alive for GitHub decisions:
-
-```bash
-pnpm dev -- run --watch
-```
-
-When owner judgement is required, the orchestrator comments on the target GitHub issue with the concrete question, recommendation and whether the answer is issue-only or durable.
-
-Reply from the repository-owner account in GitHub mobile:
-
-```text
-/decision <your answer>
-```
-
-Only repository-owner decision comments are accepted. Replies are anchored to the latest owner-decision request so a process restart does not lose an answer already sent from the phone.
-
-If the process was stopped:
-
-```bash
-pnpm dev -- resume --watch
-```
-
-Inspect saved state and evidence:
-
-```bash
-pnpm dev -- status
-```
-
 ## Model budgets
 
 The workflow does **not** choose a provider/model directly. It chooses a budget class from workflow role + issue risk:
@@ -135,21 +173,51 @@ premium
 critical
 ```
 
-Current **Codex-harness** defaults are conservative and use models verified for the present coding workflow:
+Current Codex-harness defaults use models known to work well with the current Codex flow. These are **not** the long-term model strategy.
 
-| Budget | Current Codex binding |
-| --- | --- |
-| economy | GPT-5.3-Codex / low |
-| balanced | GPT-5.3-Codex / medium |
-| coding | GPT-5.3-Codex / high |
-| premium | GPT-5.6 Sol / high |
-| critical | GPT-5.6 Sol / xhigh |
+The target provider policy is deliberately cross-provider. OpenAI, Anthropic, DeepSeek, Qwen, Kimi, MiniMax, GLM and validated local models can all compete for each budget class. Bindings should be selected by repository-specific evals and actual cost/latency, not vendor loyalty.
 
-High-risk issues deterministically escalate judgement-heavy stages. Deterministic backlog/Git/GitHub/test/state operations use no model.
+Chinese/open-weight models are especially interesting for high-volume economy, balanced and coding roles because current API pricing can be dramatically lower than premium frontier models. High-risk and security roles should only move after they clear the same eval threshold.
 
-This abstraction is the basis for later OpenCode support. Under OpenCode, the same policy can bind economy/balanced to cheaper GPT-5.6 Luna/Terra or validated local models, while independent review can use a different provider/model family. None of that changes issue routing or the state machine.
+See `docs/MODEL_BUDGETS.md` for the complete policy and candidate models.
 
-See `docs/MODEL_BUDGETS.md` for the complete decision and target OpenCode mapping.
+## Native integrations
+
+`dev-orchestrator` should not become three separate implementations.
+
+The intended shape is:
+
+```text
+Codex plugin/skill ─┐
+Claude Code plugin ─┼─→ dev-orchestrator core
+OpenCode plugin ────┘
+                         ↓
+                 state + routing + GitHub
+                         ↓
+                 selected coding harness/model
+```
+
+The native integrations provide convenient commands, status and handoff from inside each coding environment. The standalone core remains authoritative for long-running workflows, persistent state, cross-provider routing and overnight operation.
+
+See `docs/HARNESS_INTEGRATIONS.md`.
+
+## Phone workflow
+
+Start the next issue and stay alive for GitHub decisions:
+
+```bash
+pnpm dev -- run --watch
+```
+
+When owner judgement is required, the orchestrator comments on the target GitHub issue with the concrete question, recommendation and whether the answer is issue-only or durable.
+
+Only repository-owner decision comments are accepted. Replies are anchored to the latest owner-decision request so a process restart does not lose an answer already sent from the phone.
+
+Inspect saved state and evidence with:
+
+```bash
+pnpm dev -- status
+```
 
 ## Safety and scope boundaries
 
@@ -188,6 +256,7 @@ pnpm build
 ## Design docs
 
 - `docs/WORKFLOW.md` — complete execution contract and human gates
-- `docs/MODEL_BUDGETS.md` — role/risk budget policy and OpenCode bridge
+- `docs/MODEL_BUDGETS.md` — role/risk budget policy and cross-provider model strategy
+- `docs/HARNESS_INTEGRATIONS.md` — standalone core + native Codex/Claude Code/OpenCode integration strategy
 - `docs/ARCHITECTURE.md` — component and trust-boundary design
 - `AGENTS.md` — execution constraints for changes to this repository
