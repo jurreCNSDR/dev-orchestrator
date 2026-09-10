@@ -7,7 +7,6 @@ const ConfigSchema = z.object({
   repository: z.string().min(3),
   repositoryPath: z.string().min(1),
   backlogPath: z.string().default("docs/BACKLOG.md"),
-  changelogPath: z.string().default("docs/CHANGELOG.md"),
   baseBranch: z.string().default("main"),
   maxReviewCycles: z.number().int().min(1).max(5).default(2),
   validation: z.array(z.string().min(1)).default([
