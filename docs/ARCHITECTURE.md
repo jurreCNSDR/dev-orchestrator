@@ -2,15 +2,24 @@
 
 ## Purpose
 
-`dev-orchestrator` coordinates issue-driven development work without making a coding harness, model or chat session the source of truth for workflow state or completion.
+`dev-orchestrator` coordinates issue-driven development work without making a coding harness, model, plugin or chat session the source of truth for workflow state or completion.
 
 The architecture separates:
 
 1. **repository contract** — backlog, GitHub issue, workflow requirements, AGENTS.md and durable project docs
 2. **control plane** — state machine, pre-flight, human gates, verification/review policy, retry budgets and publication rules
 3. **model policy** — workflow role/risk → budget class
-4. **coding harness** — Codex first; OpenCode later; replaceable without changing workflow semantics
-5. **GitHub control surface** — issue/PR state, comments and phone-friendly owner interaction
+4. **coding harnesses** — Codex first; OpenCode/Claude Code later; replaceable without changing workflow semantics
+5. **native integrations** — thin Codex/Claude Code/OpenCode plugin shells over the same core
+6. **GitHub control surface** — issue/PR state, comments and phone-friendly owner interaction
+
+## Architectural rule
+
+`dev-orchestrator` should be **plugin-native but not plugin-owned**.
+
+Native plugins provide convenient commands, status, notifications and host registration. The standalone core remains authoritative for long-running state, routing, verification/review and publication. This preserves overnight execution and allows one run to use different harnesses/providers without tying process lifetime to one coding product.
+
+See `docs/HARNESS_INTEGRATIONS.md`.
 
 ## Repository contract
 
@@ -33,6 +42,10 @@ Current commands:
 - `status` — inspect persisted state
 
 `--watch` allows owner decisions to be answered from GitHub while the process remains running.
+
+The CLI is also the initial stable integration boundary. Native plugins should call the core rather than duplicate workflow logic.
+
+A small daemon/control API may be added later for overnight service operation, plugins, a mobile UI and remote workers.
 
 ### Pre-flight
 
@@ -164,9 +177,9 @@ premium
 critical
 ```
 
-Concrete model bindings are configuration. See `docs/MODEL_BUDGETS.md`.
+Concrete provider/model bindings are configuration. The model policy is deliberately cross-provider; Chinese/open-weight, Western cloud and local models are evaluated under the same role-specific quality threshold.
 
-This layer is the bridge to OpenCode: a future adapter can map the same profile to a provider-qualified OpenCode model/variant, including cloud or local providers, without changing issue parsing, workflow state or review logic.
+See `docs/MODEL_BUDGETS.md`.
 
 ## Harness abstraction
 
@@ -184,11 +197,28 @@ interface CodingHarness {
 
 V1 implements `CodexCliHarness` through `codex exec`.
 
-A future `OpenCodeHarness` should implement this same contract rather than becoming a second workflow engine.
+Future harnesses should implement the same contract rather than becoming separate workflow engines. An OpenCode harness is especially valuable because it unlocks provider-qualified cloud and local model bindings. Claude Code can later serve as another implementation/review harness and native control surface.
+
+## Native integration layer
+
+The target shape is:
+
+```text
+Codex plugin/skill ─┐
+Claude Code plugin ─┼──→ core CLI/API
+OpenCode plugin ────┘       ↓
+                       workflow engine
+                            ↓
+                      selected harness
+```
+
+Plugins may expose commands, status, notifications, host-specific hooks and harness registration. They must not own authoritative workflow state.
+
+This keeps the same overnight run alive even if an interactive coding client closes or a later stage uses a different model family.
 
 ## Publication boundary
 
-The orchestrator—not implementation/review sessions—owns:
+The orchestrator—not implementation/review sessions or native plugins—owns:
 
 - issue workflow comments
 - owner-input requests
@@ -209,15 +239,19 @@ V1 stops at a merge-ready PR. Owner merge remains intentional.
 - Destructive Git operations are outside the workflow.
 - Production credentials/mutations and deployment remain explicit owner boundaries.
 - Public history describes work/evidence and does not mention internal tools/models/automation.
+- Remote model providers must be evaluated for source-code/data handling; secrets remain excluded regardless of provider.
 
 ## Evolution path
 
 The next architecture steps should happen only when usage justifies them:
 
 1. prove the optimized Codex workflow against real issues
-2. add representative workflow evals and cost/latency telemetry
-3. add an `OpenCodeHarness` using the existing model-budget profiles
-4. test cross-model independent review
-5. bind low-risk budget classes to validated local models
-6. replace JSON state with SQLite/Postgres when concurrent/multi-repo workers arrive
-7. add remote workers and a dedicated mobile control UI only when GitHub becomes limiting
+2. add representative workflow evals plus model cost/latency/error telemetry
+3. benchmark cross-provider candidates, including DeepSeek/Qwen/Kimi/MiniMax/GLM and local models
+4. add an `OpenCodeHarness` plus thin OpenCode plugin over the existing core
+5. test cross-model independent review
+6. add Claude Code and Codex native plugin shells as control surfaces
+7. bind low-risk budget classes to validated cheap/local models
+8. add a daemon/control API for true overnight/background service operation
+9. replace JSON state with SQLite/Postgres when concurrent/multi-repo workers arrive
+10. add remote workers and a dedicated mobile UI only when GitHub becomes limiting
