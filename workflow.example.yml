@@ -1,10 +1,55 @@
 repository: jurreCNSDR/roi-calculator
 repositoryPath: /absolute/path/to/roi-calculator
 backlogPath: docs/BACKLOG.md
+changelogPath: docs/CHANGELOG.md
 baseBranch: main
+
+# Separate budgets prevent an endless review loop from also consuming the
+# verification retry budget.
 maxReviewCycles: 2
+maxVerificationRemediations: 1
+
+# Baseline deterministic gates. Issue-specific browser/migration/external
+# verification is routed from each issue's Workflow requirements section.
 validation:
   - pnpm lint
   - pnpm typecheck
   - pnpm test
   - pnpm build
+
+preflight:
+  requiredEnv:
+    - GITHUB_TOKEN
+  commands:
+    - git --version
+    - codex --version
+
+# Workflow code routes to budget classes, not providers. These bindings are the
+# current Codex defaults and can later be replaced by an OpenCode adapter or
+# local/OpenAI-compatible models without changing the state machine.
+modelPolicy:
+  roleBudgets:
+    plan: balanced
+    implement: coding
+    remediate: coding
+    independent-review: balanced
+    security-review: premium
+    browser-verification: economy
+    migration-verification: balanced
+    external-service-verification: economy
+  budgets:
+    economy:
+      model: gpt-5.6-luna
+      reasoningEffort: low
+    balanced:
+      model: gpt-5.6-terra
+      reasoningEffort: medium
+    coding:
+      model: gpt-5.3-codex
+      reasoningEffort: high
+    premium:
+      model: gpt-5.6-sol
+      reasoningEffort: high
+    critical:
+      model: gpt-5.6-sol
+      reasoningEffort: xhigh
