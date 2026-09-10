@@ -33,7 +33,7 @@ export function parseWorkflowRequirements(issueBody: string): WorkflowRequiremen
   for (const line of section.split(/\r?\n/)) {
     const match = line.match(/^\s*-\s+(.+?):\s*(.+?)\s*$/);
     if (!match) continue;
-    values.set(normalizeLabel(match[1]), match[2].trim());
+    values.set(normalizeLabel(match[1]), normalizeValue(match[2]));
   }
 
   return {
@@ -73,7 +73,7 @@ export function parseDependencies(issueBody: string): number[] {
 
 export function parseRisk(issueBody: string): IssueRisk {
   const section = getSection(issueBody, /^risk$/i);
-  const value = section?.trim().toLowerCase() ?? "";
+  const value = normalizeValue(section ?? "").toLowerCase();
   if (/\bhigh\b/.test(value)) return "high";
   if (/\blow\b/.test(value)) return "low";
   return "normal";
@@ -96,11 +96,15 @@ function getSection(markdown: string, heading: RegExp): string | null {
 }
 
 function normalizeLabel(value: string): string {
+  return normalizeValue(value).toLowerCase().replace(/\s+/g, " ");
+}
+
+function normalizeValue(value: string): string {
   return value
     .replace(/\*\*/g, "")
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, " ");
+    .replace(/__/g, "")
+    .replace(/`/g, "")
+    .trim();
 }
 
 function findValue(values: Map<string, string>, labels: string[]): string | undefined {
