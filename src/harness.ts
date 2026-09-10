@@ -42,6 +42,8 @@ const ExecutionSchema = z.object({
 type Schema = z.ZodTypeAny;
 type SandboxMode = "read-only" | "workspace-write";
 
+type JsonSchema = Record<string, unknown>;
+
 export interface CodingHarness {
   plan(cwd: string, prompt: string): Promise<PlanResult>;
   implement(cwd: string, prompt: string): Promise<ExecutionResult>;
@@ -51,25 +53,26 @@ export interface CodingHarness {
 
 export class CodexCliHarness implements CodingHarness {
   async plan(cwd: string, prompt: string): Promise<PlanResult> {
-    return this.runStructured(cwd, prompt, PlanSchema, "read-only") as Promise<PlanResult>;
+    return this.runStructured(cwd, prompt, PlanSchema, planJsonSchema, "read-only") as Promise<PlanResult>;
   }
 
   async implement(cwd: string, prompt: string): Promise<ExecutionResult> {
-    return this.runStructured(cwd, prompt, ExecutionSchema, "workspace-write") as Promise<ExecutionResult>;
+    return this.runStructured(cwd, prompt, ExecutionSchema, executionJsonSchema, "workspace-write") as Promise<ExecutionResult>;
   }
 
   async review(cwd: string, prompt: string): Promise<ReviewResult> {
-    return this.runStructured(cwd, prompt, ReviewSchema, "read-only") as Promise<ReviewResult>;
+    return this.runStructured(cwd, prompt, ReviewSchema, reviewJsonSchema, "read-only") as Promise<ReviewResult>;
   }
 
   async remediate(cwd: string, prompt: string): Promise<ExecutionResult> {
-    return this.runStructured(cwd, prompt, ExecutionSchema, "workspace-write") as Promise<ExecutionResult>;
+    return this.runStructured(cwd, prompt, ExecutionSchema, executionJsonSchema, "workspace-write") as Promise<ExecutionResult>;
   }
 
   private async runStructured(
     cwd: string,
     prompt: string,
     schema: Schema,
+    outputSchema: JsonSchema,
     sandbox: SandboxMode
   ): Promise<unknown> {
     const dir = await mkdtemp(join(tmpdir(), "dev-orchestrator-"));
@@ -77,7 +80,7 @@ export class CodexCliHarness implements CodingHarness {
     const outputPath = join(dir, "output.json");
 
     try {
-      await writeFile(schemaPath, JSON.stringify(outputEnvelopeSchema), "utf8");
+      await writeFile(schemaPath, JSON.stringify(outputSchema), "utf8");
       await execa(
         "codex",
         [
@@ -100,10 +103,65 @@ export class CodexCliHarness implements CodingHarness {
   }
 }
 
-// Codex enforces a JSON object envelope; Zod below remains the authoritative runtime
-// validator for each workflow stage. This avoids coupling the orchestration contract to
-// a schema-conversion package while the V1 surface is still small.
-const outputEnvelopeSchema = {
+const stringArray = { type: "array", items: { type: "string" } };
+
+const planJsonSchema: JsonSchema = {
   type: "object",
-  additionalProperties: true
+  additionalProperties: false,
+  required: ["status", "plan", "affectedAreas", "risks"],
+  properties: {
+    status: { type: "string", enum: ["READY", "NEEDS_OWNER"] },
+    plan: stringArray,
+    affectedAreas: stringArray,
+    risks: stringArray,
+    decision: {
+      type: "object",
+      additionalProperties: false,
+      required: ["category", "question", "recommendation"],
+      properties: {
+        category: {
+          type: "string",
+          enum: ["product", "architecture", "security", "data", "billing", "infrastructure", "irreversible"]
+        },
+        question: { type: "string" },
+        recommendation: { type: "string" },
+        options: stringArray
+      }
+    }
+  }
+};
+
+const executionJsonSchema: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["summary", "validation", "risks"],
+  properties: {
+    summary: { type: "string" },
+    validation: stringArray,
+    risks: stringArray
+  }
+};
+
+const reviewJsonSchema: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["verdict", "findings"],
+  properties: {
+    verdict: { type: "string", enum: ["PASS", "FAIL"] },
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["severity", "title", "evidence", "requirement"],
+        properties: {
+          severity: { type: "string", enum: ["BLOCKER", "DEFECT", "FOLLOW_UP"] },
+          title: { type: "string" },
+          evidence: { type: "string" },
+          requirement: { type: "string" },
+          suggestedFix: { type: "string" }
+        }
+      }
+    }
+  }
 };
