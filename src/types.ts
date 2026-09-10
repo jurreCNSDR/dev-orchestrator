@@ -170,6 +170,7 @@ export interface RunState {
   worktreePath?: string;
   policy: IssueExecutionPolicy;
   reviewCycle: number;
+  verificationRemediationCycle: number;
   baseSha?: string;
   implementationSha?: string;
   verificationSha?: string;
