@@ -183,6 +183,8 @@ export interface RunState {
   specialVerifications: SpecialVerificationRecord[];
   ownerDecisions: OwnerDecisionRecord[];
   pendingDecision?: OwnerDecisionRequest;
+  pendingRemediationFindings?: ReviewFinding[];
+  pendingRemediationSource?: "verification" | "review";
   blockedReason?: string;
   pullRequest?: { number: number; url: string };
   createdAt: string;
