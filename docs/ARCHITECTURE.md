@@ -1,72 +1,272 @@
-# Architecture
+# Dev Orchestrator — Architecture
 
-## Purpose
+_Status: v0.0.1 architecture contract_
 
-`dev-orchestrator` coordinates issue-driven development work without making a coding harness, model, plugin or chat session the source of truth for workflow state or completion.
+## 1. Architectural goal
 
-The architecture separates:
+Dev Orchestrator is a small standalone control plane around replaceable coding harnesses.
 
-1. **repository contract** — backlog, GitHub issue, workflow requirements, AGENTS.md and durable project docs
-2. **control plane** — state machine, pre-flight, human gates, verification/review policy, retry budgets and publication rules
-3. **model policy** — workflow role/risk → budget class
-4. **coding harnesses** — Codex first; OpenCode/Claude Code later; replaceable without changing workflow semantics
-5. **native integrations** — thin Codex/Claude Code/OpenCode plugin shells over the same core
-6. **GitHub control surface** — issue/PR state, comments and phone-friendly owner interaction
+It should make one issue-driven development loop reliable before adding broader automation.
 
-## Architectural rule
+The key separation is:
 
-`dev-orchestrator` should be **plugin-native but not plugin-owned**.
+```text
+target repository / GitHub issue
+          ↓
+Dev Orchestrator control plane
+          ↓
+coding harness adapter
+          ↓
+model/provider
+```
 
-Native plugins provide convenient commands, status, notifications and host registration. The standalone core remains authoritative for long-running state, routing, verification/review and publication. This preserves overnight execution and allows one run to use different harnesses/providers without tying process lifetime to one coding product.
+The orchestrator owns workflow semantics, state, authority, verification/review gates and publication. The coding harness owns execution inside the approved scope.
 
-See `docs/HARNESS_INTEGRATIONS.md`.
+---
 
-## Repository contract
+## 2. v0.0.1 constraints
 
-The target repository is authoritative.
+v0.0.1 deliberately supports:
 
-- `docs/BACKLOG.md` provides intended issue order.
-- Each GitHub issue provides acceptance criteria, dependencies, verification requirements and `Workflow requirements` routing metadata.
-- `AGENTS.md` and durable project docs constrain implementation choices.
+- one configured target repository;
+- one active issue/run at a time;
+- GitHub issues/backlog as the work source;
+- local CLI operation;
+- Codex CLI as the only real coding harness;
+- local JSON state persistence;
+- isolated Git worktree/branch per issue;
+- deterministic shell verification;
+- optional special verification;
+- fresh independent/security review when policy requires it;
+- bounded remediation;
+- GitHub owner decisions;
+- merge-ready PR publication;
+- owner merge.
 
-The orchestrator does not infer a generic workflow when the issue already states one.
+v0.0.1 deliberately does **not** require:
 
-## Control plane
+- a web UI;
+- a daemon/service;
+- Postgres/Redis;
+- multiple simultaneous runs;
+- OpenCode/Claude Code integrations;
+- direct model API/OpenRouter execution;
+- automatic provider failover;
+- cost accounting;
+- auto-merge;
+- deployment;
+- production credentials;
+- multi-repository scheduling.
+
+Do not introduce infrastructure for these deferred concerns before a real issue requires it.
+
+---
+
+## 3. Source-of-truth hierarchy
+
+### Target repository
+
+The target repository is authoritative for the product being changed.
+
+Relevant durable inputs may include:
+
+- `AGENTS.md`;
+- `docs/PRODUCT.md`;
+- architecture/security/design/data docs where present;
+- `docs/BACKLOG.md`;
+- tests and existing implementation;
+- durable decision records.
+
+### GitHub issue
+
+A GitHub issue is the bounded unit of work.
+
+It provides:
+
+- goal;
+- task-specific context;
+- acceptance criteria;
+- out-of-scope boundaries;
+- hard dependencies;
+- risk;
+- verification requirements;
+- workflow overrides where needed.
+
+### Dev Orchestrator local state
+
+The state file records execution progress/evidence. It is operational state, not product truth.
+
+If durable product/architecture policy changes, that change belongs in the target repository and requires owner authority.
+
+---
+
+## 4. Main components
 
 ### CLI
 
-Current commands:
+`src/cli.ts` is the primary operator surface.
 
-- `run` — start work on the next executable backlog issue
-- `resume` — continue a persisted non-terminal run
-- `status` — inspect persisted state
-
-`--watch` allows owner decisions to be answered from GitHub while the process remains running.
-
-The CLI is also the initial stable integration boundary. Native plugins should call the core rather than duplicate workflow logic.
-
-A small daemon/control API may be added later for overnight service operation, plugins, a mobile UI and remote workers.
-
-### Pre-flight
-
-Pre-flight is deterministic and occurs before model work. It checks relevant issue/repository/environment conditions such as:
-
-- issue is open
-- dependencies are closed
-- no open PR already appears to handle the issue
-- target repository is clean
-- configured environment variables exist
-- configured local tools are available
-- production-credential boundaries are not crossed autonomously
-
-### Workflow engine
-
-The workflow engine owns state transitions. A coding session cannot transition itself to merge-ready.
-
-Current states include:
+v0.0.1 jobs:
 
 ```text
-IDLE
+refine <issue>
+run <issue>
+run --backlog
+status
+resume
+```
+
+Exact argument syntax may differ, but these responsibilities stay distinct.
+
+The CLI should remain thin: parse operator intent, load configuration/state and invoke the control-plane services.
+
+### Configuration
+
+`workflow.yml` is local/machine/repository configuration.
+
+It may define:
+
+- target repository identity/path;
+- backlog/changelog paths;
+- base branch;
+- deterministic verification commands;
+- preflight requirements;
+- retry budgets;
+- repository-level workflow defaults;
+- current harness/model bindings.
+
+Secrets do not belong in this file.
+
+Configuration can authorize an action at most; runtime evidence may still make the orchestrator choose to stop.
+
+### Backlog adapter
+
+`src/backlog.ts` reads the target repository's canonical execution sequence.
+
+Backlog order is relevant only for backlog mode. Explicit `run <issue>` does not bypass the selected issue's hard dependency/preflight checks.
+
+### GitHub adapter
+
+`src/github.ts` owns GitHub API interaction such as:
+
+- fetching issues;
+- updating/refining an issue after explicit approval;
+- owner-decision comments;
+- dependency/PR checks where relevant;
+- creating/reusing pull requests.
+
+GitHub is an adapter/control surface, not the workflow engine.
+
+### Workflow policy compiler
+
+Issue metadata + repository defaults + observed context produce an effective execution policy.
+
+Rules:
+
+- explicit safety requirements cannot be silently weakened;
+- inference may make execution stricter when risk/context warrants it;
+- missing metadata resolves conservatively;
+- the effective policy should be inspectable before write-capable work.
+
+### State store
+
+v0.0.1 uses one atomic local JSON state file under `.dev-orchestrator/`.
+
+Persist meaningful execution facts such as:
+
+- repository/issue;
+- current state;
+- effective policy;
+- branch/worktree;
+- plan;
+- owner decisions;
+- execution result;
+- verification results;
+- review/special-verification records;
+- remediation state;
+- exact Git SHAs;
+- blocker;
+- PR metadata.
+
+Use SQLite/Postgres only when concurrent/history requirements make a single JSON document inadequate.
+
+### Git/worktree adapter
+
+Every implementation issue runs in an isolated worktree and issue branch.
+
+The base repository must remain clean before a run creates a new worktree.
+
+Important invariants:
+
+- implementation/remediation writes only inside the issue worktree;
+- checkpoint commits establish stable evidence boundaries;
+- review evaluates a committed implementation;
+- implementation evidence is tied to exact SHAs;
+- unexpected code changes after the reviewed implementation block publication.
+
+### Coding harness
+
+The durable interface is conceptually:
+
+```ts
+interface CodingHarness {
+  plan(...): Promise<PlanResult>;
+  implement(...): Promise<ExecutionResult>;
+  review(...): Promise<ReviewResult>;
+  remediate(...): Promise<ExecutionResult>;
+  verify(...): Promise<SpecialVerificationResult>;
+}
+```
+
+v0.0.1 real adapter: `CodexCliHarness`.
+
+Harness rules:
+
+- planning/review are read-only;
+- implementation/remediation receive worktree-write access;
+- special verification may create temporary/ignored artifacts but cannot alter proposed implementation scope;
+- structured output is runtime-validated;
+- the harness cannot mark a run merge-ready itself.
+
+Future harnesses implement the same semantic contract rather than creating separate workflow engines.
+
+---
+
+## 5. Issue refinement architecture
+
+Refinement is a separate read-only workflow from implementation.
+
+```text
+GitHub issue
+   ↓
+inspect target repo/docs/code/tests
+   ↓
+assess readiness/risk/dependencies
+   ↓
+propose complete rewritten issue
+   ↓
+remaining material questions?
+   ├─ yes → owner answers
+   └─ no
+   ↓
+preview issue diff
+   ↓
+explicit owner approval
+   ↓
+update GitHub issue
+```
+
+The refiner may recommend issue splitting or a prerequisite. It must never create/reprioritize work without explicit owner approval.
+
+Refinement must not modify target-repository files.
+
+---
+
+## 6. Execution state machine
+
+The exact state names can evolve, but v0.0.1 needs durable states covering:
+
+```text
 SELECTING
 PREFLIGHT
 PLANNING
@@ -80,178 +280,207 @@ FIXING
 FINAL_VERIFY
 FINALIZING
 READY_TO_MERGE
-COMPLETED
 BLOCKED
 FAILED
 CANCELLED
 ```
 
-The exact route through these states is compiled from the issue's `Workflow requirements` plus observed implementation evidence.
+State transitions belong to the orchestrator, not prompts/models.
 
-### Owner decisions
+`BLOCKED` is a normal safe outcome when progress requires owner/external action or retry limits are exhausted.
 
-Owner decisions are explicit state, not conversational side effects.
+`FAILED` is reserved for unrecoverable orchestration/software failures.
 
-A decision request records:
+---
 
-- category
-- question
-- recommendation/options
-- issue-only vs durable scope
-- durable files that should capture the answer where relevant
+## 7. Preflight
 
-Only repository-owner `/decision ...` comments are accepted. GitHub is the V1 mobile control surface.
+Preflight happens before expensive/write-capable work.
 
-### Evidence store
+Typical checks:
 
-V1 uses an atomic local JSON state file under `.dev-orchestrator/`. It persists:
+- issue exists/open;
+- hard dependencies are satisfied;
+- target base checkout is clean;
+- no clearly conflicting/open PR already handles the issue;
+- configured tools are present;
+- required environment variables exist;
+- prohibited production boundaries are not required.
 
-- parsed issue policy
-- plan
-- owner decisions
-- execution output
-- deterministic validation
-- special-verification evidence
-- independent/security reviews
-- remediation context
-- exact Git SHAs associated with evidence
-- PR metadata
+Preflight is deterministic where possible.
 
-Evidence is reusable only when it applies to the exact current commit SHA.
+---
 
-SQLite/Postgres is intentionally deferred until concurrent/multi-repository operation justifies it.
+## 8. Owner decisions
 
-## Git/worktree boundary
+Material decisions are explicit workflow records, not conversational side effects.
 
-Each issue executes in an isolated Git worktree and issue branch.
+Categories may include:
 
-Implementation/remediation is checkpointed before independent verification/review. Reviews evaluate a concrete commit/diff rather than an unstable working tree.
+- product;
+- architecture;
+- security;
+- data;
+- billing;
+- infrastructure;
+- scope;
+- environment;
+- irreversible action.
 
-Before finalization, `HEAD` must still equal the reviewed implementation SHA. Finalization may then modify only configured project-record files such as backlog/changelog. Any unexpected code/config change after review blocks publication.
+The planner/implementer should inspect durable repository decisions first and avoid re-asking settled questions.
 
-This creates the invariant:
+Ordinary reversible implementation choices do not involve the owner.
 
-> the implementation proposed for merge is the implementation that passed the required reviews.
+For v0.0.1 owner decisions are requested/answered through GitHub. Only the repository-owner response matching the current decision request is authoritative.
 
-## Verification architecture
+---
 
-### Deterministic verification
+## 9. Verification architecture
 
-Configured shell commands run directly and exit codes are authoritative.
+### Baseline deterministic verification
 
-### Specialized verification
+Configured shell commands execute directly. Exit status/output is evidence.
 
-Issue workflow metadata can route to browser, migration or external-service verification. Conditional requirements are resolved using issue context and actual changed files.
-
-Specialized verification may use a model/harness to drive tools and summarize evidence, but it may not mutate tracked implementation scope.
-
-## Review architecture
-
-Independent review and adversarial security review are distinct roles. Each runs in a fresh harness session when the issue requires it.
-
-Only `BLOCKER`/`DEFECT` findings authorize remediation. `FOLLOW_UP` discoveries remain outside current scope.
-
-Review and verification remediation use separate bounded budgets so one type of failure cannot consume the other's retry allowance.
-
-## Model policy layer
-
-Workflow code never selects a provider because a model says it wants one.
-
-The control plane resolves:
+A normal target repository may use:
 
 ```text
-workflow role + issue risk
-        ↓
-ModelBudgetClass
-        ↓
-ModelInvocationProfile
+lint
+→ typecheck
+→ unit/integration tests
+→ build
 ```
 
-Current durable budget classes are:
+The exact commands are repository configuration.
+
+### Special verification
+
+Policy may require additional evidence:
+
+- browser/e2e;
+- migration;
+- external-service/sandbox verification.
+
+Special verification may use the harness to operate tools but cannot mutate tracked implementation state.
+
+### Final verification
+
+After remediation/review, deterministic verification runs again before publication.
+
+---
+
+## 10. Review and remediation
+
+Fresh review receives repository context, issue requirements, actual diff/code and verification evidence. It should not receive a persuasive implementer narrative that biases the reviewer.
+
+Findings:
+
+- `BLOCKER` — cannot complete safely/correctly;
+- `DEFECT` — demonstrable in-scope implementation error;
+- `FOLLOW_UP` — useful adjacent/future work outside current issue.
+
+Only `BLOCKER` and `DEFECT` authorize automatic remediation.
+
+`FOLLOW_UP` may be surfaced to the owner but does not expand current scope or automatically create backlog work.
+
+After remediation:
 
 ```text
-economy
-balanced
-coding
-premium
-critical
+code changed
+→ new checkpoint SHA
+→ deterministic verification
+→ required special verification
+→ required reviews again
 ```
 
-Concrete provider/model bindings are configuration. The model policy is deliberately cross-provider; Chinese/open-weight, Western cloud and local models are evaluated under the same role-specific quality threshold.
+Retries are bounded by stage-specific budgets.
 
-See `docs/MODEL_BUDGETS.md`.
+---
 
-## Harness abstraction
+## 11. Evidence boundary
 
-Conceptually:
+A central invariant:
 
-```ts
-interface CodingHarness {
-  plan(cwd, prompt, profile): Promise<PlanResult>;
-  implement(cwd, prompt, profile): Promise<ExecutionResult>;
-  review(cwd, prompt, profile): Promise<ReviewResult>;
-  remediate(cwd, prompt, profile): Promise<ExecutionResult>;
-  verify(cwd, prompt, profile): Promise<SpecialVerificationResult>;
-}
-```
+> **The implementation presented for merge is the implementation that passed required verification/review.**
 
-V1 implements `CodexCliHarness` through `codex exec`.
+Store exact SHAs for implementation, verification and review.
 
-Future harnesses should implement the same contract rather than becoming separate workflow engines. An OpenCode harness is especially valuable because it unlocks provider-qualified cloud and local model bindings. Claude Code can later serve as another implementation/review harness and native control surface.
+If implementation changes, stale review/special-verification evidence cannot be reused.
 
-## Native integration layer
+Before finalization, `HEAD` must match the reviewed implementation SHA.
 
-The target shape is:
+Finalization may then change only explicitly allowed project-record files such as backlog/changelog.
+
+---
+
+## 12. Finalization and publication
+
+Finalization must be crash-safe and idempotent.
+
+Required ordering conceptually:
 
 ```text
-Codex plugin/skill ─┐
-Claude Code plugin ─┼──→ core CLI/API
-OpenCode plugin ────┘       ↓
-                       workflow engine
-                            ↓
-                      selected harness
+validate final public-history content
+→ mutate allowed project records
+→ create finalization commit
+→ persist/reconcile final SHA
+→ push branch (safe retry)
+→ create/reuse PR (safe retry)
+→ READY_TO_MERGE
 ```
 
-Plugins may expose commands, status, notifications, host-specific hooks and harness registration. They must not own authoritative workflow state.
+A restart must be able to recognize already-completed safe steps rather than duplicate them.
 
-This keeps the same overnight run alive even if an interactive coding client closes or a later stage uses a different model family.
+v0.0.1 never merges or deploys automatically.
 
-## Publication boundary
+---
 
-The orchestrator—not implementation/review sessions or native plugins—owns:
+## 13. Recovery
 
-- issue workflow comments
-- owner-input requests
-- checkpoint/finalization boundaries
-- branch push
-- PR creation
-- completion summaries
+On startup/resume, show recovered state before new write-capable execution.
 
-V1 stops at a merge-ready PR. Owner merge remains intentional.
+Safe durable evidence may be reused only when it still applies to the exact repository/SHA.
 
-## Security boundaries
+If a write-capable process ended with ambiguous uncommitted changes and no trustworthy structured completion evidence, block rather than guess.
 
-- Credentials remain outside prompts whenever possible.
-- Planning/review sessions are read-only.
-- Implementation/remediation receives workspace-write permission only.
-- Special verification may write test/cache artifacts but must leave the tracked/unignored worktree clean.
-- `/decision` replies are accepted only from the repository owner.
-- Destructive Git operations are outside the workflow.
-- Production credentials/mutations and deployment remain explicit owner boundaries.
-- Public history describes work/evidence and does not mention internal tools/models/automation.
-- Remote model providers must be evaluated for source-code/data handling; secrets remain excluded regardless of provider.
+A blocked handoff should explain:
 
-## Evolution path
+- goal;
+- current state;
+- what succeeded;
+- what failed;
+- relevant attempts/checks;
+- recommended owner action when known;
+- how to resume.
 
-The next architecture steps should happen only when usage justifies them:
+---
 
-1. prove the optimized Codex workflow against real issues
-2. add representative workflow evals plus model cost/latency/error telemetry
-3. benchmark cross-provider candidates, including DeepSeek/Qwen/Kimi/MiniMax/GLM and local models
-4. add an `OpenCodeHarness` plus thin OpenCode plugin over the existing core
-5. test cross-model independent review
-6. add Claude Code and Codex native plugin shells as control surfaces
-7. bind low-risk budget classes to validated cheap/local models
-8. add a daemon/control API for true overnight/background service operation
-9. replace JSON state with SQLite/Postgres when concurrent/multi-repo workers arrive
-10. add remote workers and a dedicated mobile UI only when GitHub becomes limiting
+## 14. Security boundaries
+
+- Never commit/log secrets.
+- Keep credentials out of model prompts whenever possible.
+- Do not expose production credentials by default.
+- Never autonomously mutate production/deploy/merge in v0.0.1.
+- Planning/review remain read-only.
+- GitHub owner decisions are authenticated by repository ownership.
+- Destructive Git operations are not part of normal workflow.
+- Dev Orchestrator self-modification or authority expansion always requires explicit owner approval.
+
+---
+
+## 15. Future seams, not current architecture
+
+Preserve clean seams for later:
+
+- capability-class model routing/fallbacks;
+- OpenCode/Claude Code harnesses;
+- OpenRouter/direct model APIs;
+- context compaction/handoffs;
+- hard cost budgets;
+- daemon/always-on service;
+- notifications/messaging;
+- safe parallel issue execution;
+- multi-repository workers;
+- low-risk auto-merge;
+- hosted/team persistence.
+
+Do not build these abstractions until real v0.0.1 usage demonstrates the need.
