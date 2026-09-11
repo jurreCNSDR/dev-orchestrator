@@ -1,0 +1,262 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execa } from "execa";
+import { afterEach, describe, expect, it } from "vitest";
+import { WorkflowRunner } from "../src/runner.js";
+import { StateStore } from "../src/state.js";
+import type { OrchestratorConfig } from "../src/config.js";
+import type { GitHubIssue, GitHubPort } from "../src/github.js";
+import type {
+  ExecutionResult,
+  PlanResult,
+  ReviewResult,
+  RunState,
+  SpecialVerificationResult,
+  WorkflowState
+} from "../src/types.js";
+
+const temporaryDirectories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
+
+describe("workflow integration", () => {
+  it("runs a normal issue through review remediation and finalization", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness({ reviewDefectFirst: true });
+    const github = new FakeGitHub(fixture.issue);
+
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore }).runNext();
+    const state = await stateStore.load();
+
+    expect(state?.state).toBe("READY_TO_MERGE");
+    expect(state?.pullRequest).toEqual({ number: 101, url: "https://example.test/pulls/101" });
+    expect(stateStore.transitions).toEqual([
+      "PLANNING",
+      "IMPLEMENTING",
+      "VERIFYING",
+      "REVIEWING",
+      "FIXING",
+      "VERIFYING",
+      "REVIEWING",
+      "FINAL_VERIFY",
+      "FINALIZING",
+      "READY_TO_MERGE"
+    ]);
+    expect(harness.calls).toEqual(["plan", "implement", "review", "remediate", "review"]);
+    expect(state?.reviews.filter((record) => record.result.verdict === "PASS")).toHaveLength(1);
+    expect(state?.reviews.at(-1)?.commitSha).toBe(state?.reviewedSha);
+    expect(state?.implementationSha).toBe(state?.reviewedSha);
+    expect(state?.finalSha).not.toBe(state?.reviewedSha);
+    expect(state?.worktreePath).toBeDefined();
+    expect(await readFile(join(state!.worktreePath!, "docs", "BACKLOG.md"), "utf8")).toContain(
+      "- [x] #42 — Integration fixture"
+    );
+    expect(await readFile(join(state!.worktreePath!, "docs", "CHANGELOG.md"), "utf8")).toContain(
+      "Implemented [#42 — Integration fixture]"
+    );
+    expect(await readFile(join(fixture.root, "repo", "docs", "BACKLOG.md"), "utf8")).toContain(
+      "- [ ] #42 — Integration fixture"
+    );
+    expect(github.createdPullRequests).toHaveLength(1);
+    expect(github.comments.some((comment) => comment.includes("ready for owner review"))).toBe(true);
+  });
+
+  it("pauses for an owner decision and resumes the same run", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness({ planNeedsOwner: true });
+    const github = new FakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    expect((await stateStore.load())?.state).toBe("WAITING_FOR_OWNER");
+    expect(github.comments.some((comment) => comment.includes("Owner decision required"))).toBe(true);
+
+    github.decision = "Use the documented repository convention.";
+    await runner.resume();
+    const state = await stateStore.load();
+
+    expect(state?.state).toBe("READY_TO_MERGE");
+    expect(state?.ownerDecisions).toHaveLength(1);
+    expect(state?.ownerDecisions[0]?.answer).toBe("Use the documented repository convention.");
+    expect(stateStore.transitions).toContain("WAITING_FOR_OWNER");
+    expect(harness.calls).toEqual(["plan", "implement", "review"]);
+  });
+
+  it("blocks a closed issue during preflight without creating a worktree", async () => {
+    const fixture = await createFixture({ issueState: "closed" });
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness();
+    const github = new FakeGitHub(fixture.issue);
+
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore }).runNext();
+    const state = await stateStore.load();
+
+    expect(state?.state).toBe("BLOCKED");
+    expect(state?.blockedReason).toContain("not open");
+    expect(state?.worktreePath).toBeUndefined();
+    expect(harness.calls).toEqual([]);
+    expect(github.createdPullRequests).toHaveLength(0);
+  });
+});
+
+class FakeGitHub implements GitHubPort {
+  readonly comments: string[] = [];
+  readonly createdPullRequests: Array<{ number: number; url: string }> = [];
+  decision: string | null = null;
+
+  constructor(private readonly issue: GitHubIssue) {}
+
+  async getIssue(issueNumber: number): Promise<GitHubIssue> {
+    if (issueNumber !== this.issue.number) throw new Error(`Unexpected issue #${issueNumber}`);
+    return this.issue;
+  }
+
+  async comment(_issueNumber: number, body: string): Promise<void> {
+    this.comments.push(body);
+  }
+
+  async latestDecision(): Promise<string | null> {
+    return this.decision;
+  }
+
+  async findOpenPullRequestForIssue(): Promise<{ number: number; url: string } | null> {
+    return null;
+  }
+
+  async createPullRequest(): Promise<{ number: number; url: string }> {
+    const pullRequest = { number: 101, url: "https://example.test/pulls/101" };
+    this.createdPullRequests.push(pullRequest);
+    return pullRequest;
+  }
+}
+
+class FakeHarness {
+  readonly calls: string[] = [];
+  private reviewCalls = 0;
+
+  constructor(private readonly options: { reviewDefectFirst?: boolean; planNeedsOwner?: boolean } = {}) {}
+
+  async plan(): Promise<PlanResult> {
+    this.calls.push("plan");
+    if (this.options.planNeedsOwner) {
+      return {
+        status: "NEEDS_OWNER",
+        plan: ["Implement the fixture change."],
+        affectedAreas: ["fixture"],
+        risks: [],
+        verificationPlan: [],
+        decision: {
+          category: "architecture",
+          question: "Which documented convention should the fixture use?",
+          recommendation: "Use the repository convention.",
+          durability: "issue-only"
+        }
+      };
+    }
+    return {
+      status: "READY",
+      plan: ["Implement the fixture change."],
+      affectedAreas: ["fixture"],
+      risks: [],
+      verificationPlan: []
+    };
+  }
+
+  async implement(cwd: string): Promise<ExecutionResult> {
+    this.calls.push("implement");
+    await writeFile(join(cwd, "implementation.txt"), "implemented\n", "utf8");
+    return { status: "COMPLETED", summary: "Implemented the fixture change.", validation: [], risks: [] };
+  }
+
+  async review(): Promise<ReviewResult> {
+    this.calls.push("review");
+    this.reviewCalls += 1;
+    if (this.options.reviewDefectFirst && this.reviewCalls === 1) {
+      return {
+        verdict: "FAIL",
+        findings: [{
+          severity: "DEFECT",
+          title: "Fixture needs remediation",
+          evidence: "The fixture is intentionally incomplete.",
+          requirement: "The integration fixture must contain the remediation marker."
+        }]
+      };
+    }
+    return { verdict: "PASS", findings: [] };
+  }
+
+  async remediate(cwd: string): Promise<ExecutionResult> {
+    this.calls.push("remediate");
+    await writeFile(join(cwd, "remediation.txt"), "remediated\n", "utf8");
+    return { status: "COMPLETED", summary: "Remediated the fixture change.", validation: [], risks: [] };
+  }
+
+  async verify(): Promise<SpecialVerificationResult> {
+    this.calls.push("verify");
+    return { kind: "external-service", passed: true, evidence: ["fake verification"], findings: [] };
+  }
+}
+
+class RecordingStateStore extends StateStore {
+  readonly transitions: WorkflowState[] = [];
+
+  override async transition(state: RunState, next: WorkflowState): Promise<RunState> {
+    this.transitions.push(next);
+    return super.transition(state, next);
+  }
+}
+
+async function createFixture(options: {
+  issueState?: string;
+} = {}): Promise<{ root: string; config: OrchestratorConfig; issue: GitHubIssue }> {
+  const root = await mkdtemp(join(tmpdir(), "dev-orchestrator-integration-"));
+  temporaryDirectories.push(root);
+  const repositoryPath = join(root, "repo");
+  const remotePath = join(root, "origin.git");
+
+  await mkdir(repositoryPath, { recursive: true });
+  await git(root, ["init", "--bare", remotePath]);
+  await git(repositoryPath, ["init", "-b", "main"]);
+  await git(repositoryPath, ["config", "user.email", "integration@example.test"]);
+  await git(repositoryPath, ["config", "user.name", "Integration Test"]);
+  await mkdir(join(repositoryPath, "docs"), { recursive: true });
+  await writeFile(join(repositoryPath, "docs", "BACKLOG.md"), "# Backlog\n\n- [ ] #42 — Integration fixture\n", "utf8");
+  await writeFile(join(repositoryPath, "docs", "CHANGELOG.md"), "# Changelog\n\n## Unreleased\n", "utf8");
+  await writeFile(join(repositoryPath, "README.md"), "Integration fixture\n", "utf8");
+  await git(repositoryPath, ["add", "-A"]);
+  await git(repositoryPath, ["commit", "-m", "fixture: initial repository"]);
+  await git(repositoryPath, ["remote", "add", "origin", remotePath]);
+  await git(repositoryPath, ["push", "-u", "origin", "main"]);
+
+  const issue: GitHubIssue = {
+    number: 42,
+    title: "Integration fixture",
+    body: "",
+    state: options.issueState ?? "open"
+  };
+  return {
+    root,
+    issue,
+    config: {
+      repository: "example/repository",
+      repositoryPath,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md",
+      baseBranch: "main",
+      maxReviewCycles: 2,
+      maxVerificationRemediations: 1,
+      validation: ["node -e \"process.exit(0)\""],
+      preflight: { requiredEnv: [], commands: ["node --version"] },
+      modelPolicy: {}
+    }
+  };
+}
+
+async function git(cwd: string, args: string[]): Promise<void> {
+  await execa("git", args, { cwd });
+}

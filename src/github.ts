@@ -7,7 +7,20 @@ export interface GitHubIssue {
   state: string;
 }
 
-export class GitHubClient {
+export interface GitHubPort {
+  getIssue(issueNumber: number): Promise<GitHubIssue>;
+  comment(issueNumber: number, body: string): Promise<void>;
+  latestDecision(issueNumber: number, sinceIso?: string): Promise<string | null>;
+  findOpenPullRequestForIssue(issueNumber: number): Promise<{ number: number; url: string } | null>;
+  createPullRequest(input: {
+    title: string;
+    head: string;
+    base: string;
+    body: string;
+  }): Promise<{ number: number; url: string }>;
+}
+
+export class GitHubClient implements GitHubPort {
   private readonly octokit: Octokit;
   private readonly owner: string;
   private readonly repo: string;

@@ -1,6 +1,6 @@
 import { execaCommand } from "execa";
 import type { OrchestratorConfig } from "./config.js";
-import type { GitHubClient, GitHubIssue } from "./github.js";
+import type { GitHubIssue, GitHubPort } from "./github.js";
 import { isRepositoryClean } from "./git.js";
 import type { IssueExecutionPolicy } from "./types.js";
 
@@ -12,7 +12,7 @@ export interface PreflightResult {
 
 export async function runPreflight(input: {
   config: OrchestratorConfig;
-  github: GitHubClient;
+  github: GitHubPort;
   issue: GitHubIssue;
   policy: IssueExecutionPolicy;
 }): Promise<PreflightResult> {

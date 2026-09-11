@@ -41,7 +41,7 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 ## Foundation
 
 - [x] #1 — Establish the deterministic v0.0.1 repository baseline
-- [ ] #2 — Add an end-to-end workflow test harness
+- [x] #2 — Add an end-to-end workflow test harness
 
 ## Workflow contract
 

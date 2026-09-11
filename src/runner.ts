@@ -3,7 +3,7 @@ import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { OrchestratorConfig } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
-import { GitHubClient, type GitHubIssue } from "./github.js";
+import { GitHubClient, type GitHubIssue, type GitHubPort } from "./github.js";
 import { CodexCliHarness, type CodingHarness } from "./harness.js";
 import { StateStore } from "./state.js";
 import {
@@ -43,14 +43,14 @@ export interface RunnerOptions {
 }
 
 export class WorkflowRunner {
-  private readonly github: GitHubClient;
+  private readonly github: GitHubPort;
   private readonly harness: CodingHarness;
   private readonly stateStore: StateStore;
 
   constructor(
     private readonly config: OrchestratorConfig,
     dependencies?: {
-      github?: GitHubClient;
+      github?: GitHubPort;
       harness?: CodingHarness;
       stateStore?: StateStore;
     }
