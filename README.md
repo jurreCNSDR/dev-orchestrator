@@ -1,262 +1,139 @@
 # Dev Orchestrator
 
-A small, issue-driven development workflow controller for solo-founder repositories.
+Dev Orchestrator is a CLI-first development control plane for turning approved GitHub work into verified pull requests without requiring the owner to babysit coding agents.
 
-The current implementation uses **Codex as the first coding harness** and GitHub as the mobile control surface. The orchestrator owns workflow state, human decision gates, verification/review routing, model budgets and publication boundaries. A coding harness does not decide when its own work is complete or publish directly to `main`.
+Current status: **internal pre-release; building toward v0.0.1**.
 
-The long-term design is **standalone core + thin native integrations** for Codex, Claude Code and OpenCode. The core remains harness-independent so it can run overnight, persist state, switch providers/models and later use local inference without being coupled to one coding product.
+The durable product contract lives in:
 
-## Getting started
+- [`docs/PRODUCT.md`](docs/PRODUCT.md)
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- [`docs/BACKLOG.md`](docs/BACKLOG.md)
+- [`AGENTS.md`](AGENTS.md)
 
-### 1. Prerequisites
+## v0.0.1 target
 
-Install:
+```text
+rough GitHub issue
+→ optional refinement
+→ explicit issue / next backlog issue
+→ deterministic preflight
+→ plan
+→ owner gate only when material
+→ Codex implementation in isolated worktree
+→ deterministic checks
+→ required independent review
+→ bounded remediation
+→ final verification
+→ merge-ready PR
+→ owner inspects diff + merges
+```
+
+v0.0.1 is deliberately single-repository, single-active-run, GitHub + Codex and owner-merge only.
+
+Multi-provider routing, OpenCode, local models, cost optimization, daemon mode, parallelism, auto-merge and hosted/team features are later hypotheses, not current scope.
+
+## What already exists
+
+The repository already contains prototype implementations for:
+
+- backlog issue selection;
+- GitHub issue/decision/PR integration;
+- deterministic preflight;
+- persistent local run state;
+- isolated Git worktrees;
+- Codex CLI harness abstraction;
+- role/risk model invocation policy;
+- baseline/special verification;
+- independent/security review;
+- bounded remediation;
+- exact reviewed-SHA evidence boundaries;
+- backlog/changelog finalization;
+- merge-ready PR creation.
+
+The v0.0.1 backlog focuses on making this loop deterministic, testable, operator-friendly and proven against real ROI Calculator work rather than adding more breadth.
+
+## Current prerequisites
 
 - Node.js 20+
 - `pnpm`
 - `git`
-- Codex CLI, authenticated
-- GitHub CLI (`gh`) or another way to provide `GITHUB_TOKEN`
+- authenticated Codex CLI
+- GitHub access via `GITHUB_TOKEN`
 
-Clone both the orchestrator and the target repository on the same machine:
-
-```bash
-git clone git@github.com:jurreCNSDR/dev-orchestrator.git
-git clone git@github.com:jurreCNSDR/roi-calculator.git
-```
-
-### 2. Install the orchestrator
+## Current local setup
 
 ```bash
-cd dev-orchestrator
 pnpm install
 cp workflow.example.yml workflow.yml
 ```
 
-### 3. Configure the target repository
+Edit `workflow.yml` to point at an existing clean local target repository clone.
 
-Edit `workflow.yml` and point `repositoryPath` to the **absolute local path** of the target repository:
+Example:
 
 ```yaml
 repository: jurreCNSDR/roi-calculator
-repositoryPath: /Users/you/code/roi-calculator
+repositoryPath: /absolute/path/to/roi-calculator
 backlogPath: docs/BACKLOG.md
 changelogPath: docs/CHANGELOG.md
 baseBranch: main
 ```
 
-The checked-in `workflow.example.yml` contains the complete configuration, including verification retry budgets and model-budget bindings.
-
-### 4. Provide GitHub access
-
-If GitHub CLI is already authenticated:
+If GitHub CLI is authenticated:
 
 ```bash
 export GITHUB_TOKEN="$(gh auth token)"
 ```
 
-Do not commit tokens or place them in `workflow.yml`.
+Do not commit secrets or machine-specific `workflow.yml` values.
 
-### 5. Prepare the target repository
+## Current CLI
 
-The target repository should be on an up-to-date, clean base branch:
-
-```bash
-cd /Users/you/code/roi-calculator
-git checkout main
-git pull
-git status
-```
-
-Then return to `dev-orchestrator`.
-
-### 6. Inspect current state
+The current prototype supports:
 
 ```bash
 pnpm dev -- status
-```
-
-A fresh installation should report that no saved workflow run exists.
-
-### 7. Run the next issue
-
-```bash
 pnpm dev -- run --watch
-```
-
-The orchestrator reads the next executable backlog issue, parses its workflow requirements, creates an isolated worktree, plans, implements, verifies and reviews it. It only stops for owner input when the issue contract or a newly discovered material decision requires it.
-
-When owner judgement is required, reply on the target GitHub issue from the repository-owner account:
-
-```text
-/decision <your answer>
-```
-
-With `--watch`, the workflow resumes automatically.
-
-If the process was stopped:
-
-```bash
 pnpm dev -- resume --watch
 ```
 
-A successful run ends at `READY_TO_MERGE` with a merge-ready pull request. V1 does not merge or deploy automatically.
+`run` currently selects the next executable backlog issue. Explicit `run <issue>` and `refine <issue>` are v0.0.1 backlog work, not yet implemented.
 
-## Core idea
-
-The GitHub issue already knows how it should be executed.
-
-`dev-orchestrator` parses the issue's `Workflow requirements` section and builds the execution path from it rather than applying the same expensive workflow to every issue.
-
-Example:
-
-```md
-## Workflow requirements
-- Normal implementation flow: Yes
-- Owner architecture decision first: No
-- Fresh independent review: Yes
-- Adversarial security review: Yes
-- Browser verification: No
-- Migration verification: No unless the approved contract requires an additive change
-```
-
-## Optimized workflow
+When an owner decision is required, the current GitHub flow accepts:
 
 ```text
-BACKLOG
-  ↓
-deterministic pre-flight
-  ↓
-parse issue workflow requirements + risk
-  ↓
-plan
-  ├─ known/new material owner decision → GitHub phone gate
-  └─ ordinary reversible choices → continue automatically
-  ↓
-normal implementation OR accepted research/decision recording flow
-  ↓
-baseline deterministic verification
-  ↓
-checkpoint commit
-  ↓
-issue-routed special verification
-  ├─ browser when required
-  ├─ migration when required
-  └─ external service when required
-  ↓
-issue-routed fresh reviews
-  ├─ independent review when required
-  └─ separate adversarial security review when required
-  ↓
-bounded remediation + re-verification/re-review
-  ↓
-final deterministic verification
-  ↓
-assert exact reviewed implementation SHA
-  ↓
-update backlog + changelog only
-  ↓
-push issue branch + create/reuse merge-ready PR
+/decision <answer>
 ```
 
-The owner is interrupted only for a material product/architecture/security/data/billing/infrastructure/scope/irreversible decision, a production boundary, or a blocker the bounded workflow cannot resolve safely.
-
-## Model budgets
-
-The workflow does **not** choose a provider/model directly. It chooses a budget class from workflow role + issue risk:
-
-```text
-economy
-balanced
-coding
-premium
-critical
-```
-
-Current Codex-harness defaults use models known to work well with the current Codex flow. These are **not** the long-term model strategy.
-
-The target provider policy is deliberately cross-provider. OpenAI, Anthropic, DeepSeek, Qwen, Kimi, MiniMax, GLM and validated local models can all compete for each budget class. Bindings should be selected by repository-specific evals and actual cost/latency, not vendor loyalty.
-
-Chinese/open-weight models are especially interesting for high-volume economy, balanced and coding roles because current API pricing can be dramatically lower than premium frontier models. High-risk and security roles should only move after they clear the same eval threshold.
-
-See `docs/MODEL_BUDGETS.md` for the complete policy and candidate models.
-
-## Native integrations
-
-`dev-orchestrator` should not become three separate implementations.
-
-The intended shape is:
-
-```text
-Codex plugin/skill ─┐
-Claude Code plugin ─┼─→ dev-orchestrator core
-OpenCode plugin ────┘
-                         ↓
-                 state + routing + GitHub
-                         ↓
-                 selected coding harness/model
-```
-
-The native integrations provide convenient commands, status and handoff from inside each coding environment. The standalone core remains authoritative for long-running workflows, persistent state, cross-provider routing and overnight operation.
-
-See `docs/HARNESS_INTEGRATIONS.md`.
-
-## Phone workflow
-
-Start the next issue and stay alive for GitHub decisions:
-
-```bash
-pnpm dev -- run --watch
-```
-
-When owner judgement is required, the orchestrator comments on the target GitHub issue with the concrete question, recommendation and whether the answer is issue-only or durable.
-
-Only repository-owner decision comments are accepted. Replies are anchored to the latest owner-decision request so a process restart does not lose an answer already sent from the phone.
-
-Inspect saved state and evidence with:
-
-```bash
-pnpm dev -- status
-```
-
-## Safety and scope boundaries
-
-V1 intentionally does **not**:
-
-- merge to `main`
-- deploy to production
-- autonomously use production credentials
-- silently broaden issue scope
-- allow reviewers to turn suggestions into current-issue scope
-- automatically create backlog work from reviewer suggestions
-- run multiple repositories concurrently
-- provide a custom dashboard
-- use OpenCode/local inference yet
-
-Material reviewer follow-ups are preserved in the PR/changelog for later triage rather than automatically creating issues. This avoids letting a reviewer grow the backlog without owner/product prioritization.
-
-A successful run ends at `READY_TO_MERGE`. The pull request contains `Closes #<issue>` so the target issue closes when the owner merges.
-
-## Evidence boundary
-
-Verification and review evidence is associated with exact Git commit SHAs. If implementation changes, required special verification and reviews run again.
-
-Before finalization, `HEAD` must equal the reviewed implementation SHA. After review, only the configured backlog/changelog files may change before the branch is pushed.
+A successful current run stops at `READY_TO_MERGE`. It does not merge or deploy.
 
 ## Development
 
-Run repository checks:
+The desired repository baseline is:
 
 ```bash
+pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
 ```
 
-## Design docs
+Issue #1 establishes/fixes any missing pieces of that baseline. Until then, use only scripts that actually exist; do not infer success for unavailable commands.
 
-- `docs/WORKFLOW.md` — complete execution contract and human gates
-- `docs/MODEL_BUDGETS.md` — role/risk budget policy and cross-provider model strategy
-- `docs/HARNESS_INTEGRATIONS.md` — standalone core + native Codex/Claude Code/OpenCode integration strategy
-- `docs/ARCHITECTURE.md` — component and trust-boundary design
-- `AGENTS.md` — execution constraints for changes to this repository
+## Product philosophy
+
+The most damaging failure is not a slow or blocked run. It is a run that confidently claims incorrect work is complete.
+
+Default invariant:
+
+> **When uncertain, do less and ask.**
+
+Dev Orchestrator should optimize in this order:
+
+1. quality floor;
+2. owner attention;
+3. cost;
+4. throughput.
+
+The model is a replaceable worker. The orchestrator owns engineering-process reliability.
