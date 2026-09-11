@@ -2,9 +2,11 @@
 import { loadConfig } from "./config.js";
 import { WorkflowRunner } from "./runner.js";
 import { StateStore } from "./state.js";
+import { parseRunArguments } from "./cli-args.js";
 
 async function main(): Promise<void> {
   const [command = "help", ...args] = process.argv.slice(2);
+  const runTarget = command === "run" ? parseRunArguments(args) : undefined;
   const configPath = valueAfter(args, "--config") ?? "workflow.yml";
 
   if (command === "status") {
@@ -22,7 +24,10 @@ async function main(): Promise<void> {
       throw new Error("--poll-seconds must be at least 5.");
     }
 
-    if (command === "run") await runner.runNext({ watch, pollSeconds });
+    if (command === "run") {
+      if (runTarget === undefined) await runner.runNext({ watch, pollSeconds });
+      else await runner.runIssue(runTarget, { watch, pollSeconds });
+    }
     else await runner.resume({ watch, pollSeconds });
     return;
   }
@@ -30,7 +35,9 @@ async function main(): Promise<void> {
   console.log(`dev-orchestrator
 
 Commands:
-  pnpm dev -- run [--watch] [--config workflow.yml]
+  pnpm dev -- run <issue> [--watch] [--config workflow.yml]
+  pnpm dev -- run --backlog [--watch] [--config workflow.yml]
+  pnpm dev -- run [--watch] [--config workflow.yml]  (backwards-compatible backlog alias)
   pnpm dev -- resume [--watch] [--config workflow.yml]
   pnpm dev -- status
 

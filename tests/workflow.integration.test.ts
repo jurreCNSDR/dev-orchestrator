@@ -102,6 +102,67 @@ describe("workflow integration", () => {
     expect(harness.calls).toEqual([]);
     expect(github.createdPullRequests).toHaveLength(0);
   });
+
+  it("runs an explicitly selected issue without consulting backlog order", async () => {
+    const fixture = await createFixture({
+      backlog: "# Backlog\n\n- [ ] #41 — Earlier item\n- [ ] #42 — Explicit item\n",
+      issues: [
+        { number: 41, title: "Earlier item", body: "", state: "open" },
+        { number: 42, title: "Explicit item", body: "", state: "open" }
+      ]
+    });
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issues);
+
+    await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore }).runIssue(42);
+
+    expect((await stateStore.load())?.state).toBe("READY_TO_MERGE");
+    expect((await stateStore.load())?.issueNumber).toBe(42);
+    expect(github.fetchedIssues).toEqual([42]);
+    expect(await readFile(join((await stateStore.load())!.worktreePath!, "docs", "BACKLOG.md"), "utf8")).toContain(
+      "- [x] #42 — Explicit item"
+    );
+  });
+
+  it("runNext still selects the first incomplete backlog row", async () => {
+    const fixture = await createFixture({
+      backlog: "# Backlog\n\n- [ ] #41 — First item\n- [ ] #42 — Later item\n",
+      issues: [
+        { number: 41, title: "First item", body: "", state: "open" },
+        { number: 42, title: "Later item", body: "", state: "open" }
+      ]
+    });
+    const github = new FakeGitHub(fixture.issues);
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+
+    await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore }).runNext();
+
+    expect(github.fetchedIssues).toEqual([41]);
+  });
+
+  it("blocks an explicitly selected issue when a dependency is unmet", async () => {
+    const fixture = await createFixture({
+      backlog: "# Backlog\n\n- [ ] #42 — Explicit item\n",
+      issues: [
+        {
+          number: 42,
+          title: "Explicit item",
+          body: "## Dependencies / blocked by\n- Blocked by #41\n",
+          state: "open"
+        },
+        { number: 41, title: "Dependency", body: "", state: "open" }
+      ]
+    });
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness();
+    const github = new FakeGitHub(fixture.issues);
+
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore }).runIssue(42);
+
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect((await stateStore.load())?.blockedReason).toContain("Dependency #41 is still open");
+    expect(harness.calls).toEqual([]);
+  });
 });
 
 class FakeGitHub implements GitHubPort {
@@ -109,11 +170,19 @@ class FakeGitHub implements GitHubPort {
   readonly createdPullRequests: Array<{ number: number; url: string }> = [];
   decision: string | null = null;
 
-  constructor(private readonly issue: GitHubIssue) {}
+  readonly fetchedIssues: number[] = [];
+  private readonly issueMap: Map<number, GitHubIssue>;
+
+  constructor(issues: GitHubIssue | GitHubIssue[]) {
+    const values = Array.isArray(issues) ? issues : [issues];
+    this.issueMap = new Map(values.map((issue) => [issue.number, issue]));
+  }
 
   async getIssue(issueNumber: number): Promise<GitHubIssue> {
-    if (issueNumber !== this.issue.number) throw new Error(`Unexpected issue #${issueNumber}`);
-    return this.issue;
+    this.fetchedIssues.push(issueNumber);
+    const issue = this.issueMap.get(issueNumber);
+    if (!issue) throw new Error(`Unexpected issue #${issueNumber}`);
+    return issue;
   }
 
   async comment(_issueNumber: number, body: string): Promise<void> {
@@ -213,7 +282,9 @@ class RecordingStateStore extends StateStore {
 
 async function createFixture(options: {
   issueState?: string;
-} = {}): Promise<{ root: string; config: OrchestratorConfig; issue: GitHubIssue }> {
+  backlog?: string;
+  issues?: GitHubIssue[];
+} = {}): Promise<{ root: string; config: OrchestratorConfig; issue: GitHubIssue; issues: GitHubIssue[] }> {
   const root = await mkdtemp(join(tmpdir(), "dev-orchestrator-integration-"));
   temporaryDirectories.push(root);
   const repositoryPath = join(root, "repo");
@@ -225,7 +296,11 @@ async function createFixture(options: {
   await git(repositoryPath, ["config", "user.email", "integration@example.test"]);
   await git(repositoryPath, ["config", "user.name", "Integration Test"]);
   await mkdir(join(repositoryPath, "docs"), { recursive: true });
-  await writeFile(join(repositoryPath, "docs", "BACKLOG.md"), "# Backlog\n\n- [ ] #42 — Integration fixture\n", "utf8");
+  await writeFile(
+    join(repositoryPath, "docs", "BACKLOG.md"),
+    options.backlog ?? "# Backlog\n\n- [ ] #42 — Integration fixture\n",
+    "utf8"
+  );
   await writeFile(join(repositoryPath, "docs", "CHANGELOG.md"), "# Changelog\n\n## Unreleased\n", "utf8");
   await writeFile(join(repositoryPath, "README.md"), "Integration fixture\n", "utf8");
   await git(repositoryPath, ["add", "-A"]);
@@ -239,9 +314,11 @@ async function createFixture(options: {
     body: "",
     state: options.issueState ?? "open"
   };
+  const issues = options.issues ?? [issue];
   return {
     root,
-    issue,
+    issue: issues[0] ?? issue,
+    issues,
     config: {
       repository: "example/repository",
       repositoryPath,

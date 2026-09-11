@@ -61,13 +61,14 @@ export class WorkflowRunner {
   }
 
   async runNext(options: RunnerOptions = {}): Promise<void> {
-    const existing = await this.stateStore.load();
-    if (existing && !isFinished(existing.state)) {
-      throw new Error(`Active run already exists for #${existing.issueNumber} (${existing.state}). Use resume.`);
-    }
-
+    await this.assertNoActiveRun();
     const item = await getNextBacklogItem(this.config.repositoryPath, this.config.backlogPath);
-    const issue = await this.github.getIssue(item.issueNumber);
+    await this.runIssue(item.issueNumber, options);
+  }
+
+  async runIssue(issueNumber: number, options: RunnerOptions = {}): Promise<void> {
+    await this.assertNoActiveRun();
+    const issue = await this.github.getIssue(issueNumber);
     const policy = parseIssueExecutionPolicy(issue.body);
     const now = new Date().toISOString();
     let state: RunState = {
@@ -96,6 +97,13 @@ export class WorkflowRunner {
 
     state = await this.stateStore.transition(state, "PLANNING");
     await this.planAndContinue(state, issue, options);
+  }
+
+  private async assertNoActiveRun(): Promise<void> {
+    const existing = await this.stateStore.load();
+    if (existing && !isFinished(existing.state)) {
+      throw new Error(`Active run already exists for #${existing.issueNumber} (${existing.state}). Use resume.`);
+    }
   }
 
   async resume(options: RunnerOptions = {}): Promise<void> {

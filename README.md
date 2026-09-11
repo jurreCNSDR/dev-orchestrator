@@ -94,11 +94,13 @@ The current prototype supports:
 
 ```bash
 pnpm dev -- status
+pnpm dev -- run <issue> --watch
+pnpm dev -- run --backlog --watch
 pnpm dev -- run --watch
 pnpm dev -- resume --watch
 ```
 
-`run` currently selects the next executable backlog issue. Explicit `run <issue>` and `refine <issue>` are v0.0.1 backlog work, not yet implemented.
+`run <issue>` executes that GitHub issue through the normal workflow, regardless of its position in the configured backlog. Finalization still requires a matching backlog row. Use `run --backlog` to select the first incomplete backlog row; `run` without a target remains a backwards-compatible alias. `refine <issue>` is not yet implemented.
 
 When an owner decision is required, the current GitHub flow accepts:
 
