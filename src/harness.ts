@@ -121,7 +121,7 @@ export class CodexCliHarness implements CodingHarness {
       await writeFile(schemaPath, JSON.stringify(outputEnvelopeSchema), "utf8");
       const args = ["exec", "--sandbox", sandbox];
       if (profile.model) args.push("--model", profile.model);
-      args.push("-c", `model_reasoning_effort=\"${profile.reasoningEffort}\"`);
+      args.push("-c", `model_reasoning_effort="${profile.reasoningEffort}"`);
       args.push("--output-schema", schemaPath, "--output-last-message", outputPath, prompt);
 
       await execa("codex", args, { cwd, stdio: "inherit" });

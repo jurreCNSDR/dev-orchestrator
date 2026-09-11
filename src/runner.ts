@@ -28,7 +28,6 @@ import { parseIssueExecutionPolicy } from "./workflow-requirements.js";
 import { resolveModelProfile } from "./model-policy.js";
 import { runPreflight } from "./preflight.js";
 import type {
-  ExecutionResult,
   ModelRole,
   OwnerDecisionRequest,
   ReviewFinding,

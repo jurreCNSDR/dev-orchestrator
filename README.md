@@ -56,7 +56,7 @@ The v0.0.1 backlog focuses on making this loop deterministic, testable, operator
 ## Current prerequisites
 
 - Node.js 20+
-- `pnpm`
+- pnpm 10.15.1
 - `git`
 - authenticated Codex CLI
 - GitHub access via `GITHUB_TOKEN`
@@ -64,7 +64,7 @@ The v0.0.1 backlog focuses on making this loop deterministic, testable, operator
 ## Current local setup
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 cp workflow.example.yml workflow.yml
 ```
 
@@ -110,7 +110,7 @@ A successful current run stops at `READY_TO_MERGE`. It does not merge or deploy.
 
 ## Development
 
-The desired repository baseline is:
+The repository validation baseline is:
 
 ```bash
 pnpm lint
@@ -119,7 +119,7 @@ pnpm test
 pnpm build
 ```
 
-Issue #1 establishes/fixes any missing pieces of that baseline. Until then, use only scripts that actually exist; do not infer success for unavailable commands.
+Run the full baseline before opening a pull request or handing work to the owner.
 
 ## Product philosophy
 
