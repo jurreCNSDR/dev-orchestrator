@@ -210,6 +210,18 @@ Important invariants:
 - implementation evidence is tied to exact SHAs;
 - unexpected code changes after the reviewed implementation block publication.
 
+Finalization is resumable at exact repository boundaries. Final verification is
+persisted before record mutation; backlog/changelog content is generated from
+the reviewed parent snapshot and public-history validated before either file is
+written. Record replacement uses durable temporary files and optimistic
+content checks, so an owner edit is a conflict rather than an overwrite. A
+finalization commit must have the reviewed implementation SHA as its direct
+parent, may change only the configured backlog and changelog paths, and must
+contain the exact generated record contents. The final SHA is persisted before
+a non-force push. Resume reconciles one matching unrecorded finalization commit
+and always looks up an existing open PR before creating one; ambiguous
+repository or publication state remains in `FINALIZING` or becomes `BLOCKED`.
+
 ### Coding harness
 
 The durable interface is conceptually:

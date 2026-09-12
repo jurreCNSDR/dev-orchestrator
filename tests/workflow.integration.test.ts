@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { execa } from "execa";
 import { afterEach, describe, expect, it } from "vitest";
 import { WorkflowRunner } from "../src/runner.js";
+import { applyFinalizationRecords } from "../src/finalize.js";
+import { runVerification } from "../src/verify.js";
 import { StateStore } from "../src/state.js";
 import type { OrchestratorConfig } from "../src/config.js";
 import type { GitHubIssue, GitHubPort } from "../src/github.js";
@@ -208,12 +210,99 @@ describe("workflow integration", () => {
     expect((await stateStore.load())?.blockedReason).toContain("still dirty");
     expect(harness.calls).toEqual(["plan", "implement"]);
   });
+
+  it("resumes after final verification interruption", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    let verificationCalls = 0;
+    let interrupted = false;
+    const verify = async (cwd: string, commands: string[]) => {
+      verificationCalls += 1;
+      if (verificationCalls === 2 && !interrupted) {
+        interrupted = true;
+        throw new Error("final verification interrupted");
+      }
+      return runVerification(cwd, commands);
+    };
+
+    const interruptedRunner = new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore, verify });
+    await expect(interruptedRunner.runNext()).rejects.toThrow("final verification interrupted");
+    expect((await stateStore.load())?.state).toBe("FINAL_VERIFY");
+    expect(github.createdPullRequests).toHaveLength(0);
+
+    await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore, verify }).resume();
+    expect((await stateStore.load())?.state).toBe("READY_TO_MERGE");
+    expect(verificationCalls).toBe(3);
+  });
+
+  it("repairs a partially applied record update on resume", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    let interrupted = true;
+    const applyRecords = async (records: Parameters<typeof applyFinalizationRecords>[0]) => {
+      if (interrupted) {
+        interrupted = false;
+        await writeFile(records.backlogPath, records.backlog, "utf8");
+        throw new Error("record application interrupted");
+      }
+      return applyFinalizationRecords(records);
+    };
+
+    await expect(new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore, applyRecords }).runNext()).rejects.toThrow("record application interrupted");
+    expect((await stateStore.load())?.state).toBe("FINALIZING");
+    await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore }).resume();
+
+    const state = await stateStore.load();
+    expect(state?.state).toBe("READY_TO_MERGE");
+    const changelog = await readFile(join(state!.worktreePath!, "docs", "CHANGELOG.md"), "utf8");
+    expect(changelog.match(/issues\/42/g)).toHaveLength(1);
+  });
+
+  it("retries the exact final SHA after a push interruption", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    let pushes = 0;
+    const git = {
+      pushBranch: async () => {
+        pushes += 1;
+        if (pushes === 1) throw new Error("push interrupted");
+      }
+    };
+    const runner = new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore, git });
+    await expect(runner.runNext()).rejects.toThrow("push interrupted");
+    const finalSha = (await stateStore.load())?.finalSha;
+    expect(finalSha).toBeDefined();
+    await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore, git }).resume();
+    expect((await stateStore.load())?.finalSha).toBe(finalSha);
+    expect(pushes).toBe(2);
+  });
+
+  it("reuses a PR after an ambiguous creation result", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    github.failPullRequestCreation = true;
+    await expect(new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore }).runNext()).rejects.toThrow("PR creation interrupted");
+    const finalSha = (await stateStore.load())?.finalSha;
+    github.failPullRequestCreation = false;
+    github.existingPullRequest = { number: 202, url: "https://example.test/pulls/202" };
+    await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore }).resume();
+    expect((await stateStore.load())?.state).toBe("READY_TO_MERGE");
+    expect((await stateStore.load())?.finalSha).toBe(finalSha);
+    expect(github.createdPullRequests).toHaveLength(0);
+    expect((await stateStore.load())?.pullRequest).toEqual(github.existingPullRequest);
+  });
 });
 
 class FakeGitHub implements GitHubPort {
   readonly comments: string[] = [];
   readonly createdPullRequests: Array<{ number: number; url: string }> = [];
   decision: string | null = null;
+  failPullRequestCreation = false;
+  existingPullRequest: { number: number; url: string } | null = null;
 
   readonly fetchedIssues: number[] = [];
   private readonly issueMap: Map<number, GitHubIssue>;
@@ -239,10 +328,11 @@ class FakeGitHub implements GitHubPort {
   }
 
   async findOpenPullRequestForIssue(): Promise<{ number: number; url: string } | null> {
-    return null;
+    return this.existingPullRequest;
   }
 
   async createPullRequest(): Promise<{ number: number; url: string }> {
+    if (this.failPullRequestCreation) throw new Error("PR creation interrupted");
     const pullRequest = { number: 101, url: "https://example.test/pulls/101" };
     this.createdPullRequests.push(pullRequest);
     return pullRequest;

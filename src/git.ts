@@ -49,6 +49,21 @@ export async function headSha(cwd: string): Promise<string> {
   return stdout.trim();
 }
 
+export async function parentSha(cwd: string, commit = "HEAD"): Promise<string | null> {
+  const { stdout } = await execa("git", ["rev-parse", `${commit}^`], { cwd, reject: false });
+  return stdout.trim() || null;
+}
+
+export async function workingTreeFiles(cwd: string): Promise<string[]> {
+  const { stdout } = await execa("git", ["status", "--porcelain", "--untracked-files=all"], { cwd });
+  return stdout.split(/\r?\n/).map((line) => line.slice(3).trim()).filter(Boolean);
+}
+
+export async function fileAtCommit(cwd: string, commit: string, path: string): Promise<string> {
+  const { stdout } = await execa("git", ["show", `${commit}:${path}`], { cwd });
+  return stdout;
+}
+
 export async function commitAll(cwd: string, message: string): Promise<string> {
   await execa("git", ["add", "-A"], { cwd, stdio: "inherit" });
   const { stdout } = await execa("git", ["status", "--porcelain"], { cwd });
@@ -60,3 +75,25 @@ export async function commitAll(cwd: string, message: string): Promise<string> {
 export async function pushBranch(cwd: string, branch: string): Promise<void> {
   await execa("git", ["push", "-u", "origin", branch], { cwd, stdio: "inherit" });
 }
+
+export interface GitOperations {
+  isRepositoryClean(cwd: string): Promise<boolean>;
+  changedFilesBetween(cwd: string, fromRef: string, toRef?: string): Promise<string[]>;
+  workingTreeFiles(cwd: string): Promise<string[]>;
+  headSha(cwd: string): Promise<string>;
+  parentSha(cwd: string, commit?: string): Promise<string | null>;
+  fileAtCommit(cwd: string, commit: string, path: string): Promise<string>;
+  commitAll(cwd: string, message: string): Promise<string>;
+  pushBranch(cwd: string, branch: string): Promise<void>;
+}
+
+export const productionGitOperations: GitOperations = {
+  isRepositoryClean,
+  changedFilesBetween,
+  workingTreeFiles,
+  headSha,
+  parentSha,
+  fileAtCommit,
+  commitAll,
+  pushBranch
+};

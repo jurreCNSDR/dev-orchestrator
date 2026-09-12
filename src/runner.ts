@@ -7,13 +7,10 @@ import { GitHubClient, type GitHubIssue, type GitHubPort } from "./github.js";
 import { CodexCliHarness, type CodingHarness } from "./harness.js";
 import { StateStore } from "./state.js";
 import {
-  changedFilesBetween,
-  commitAll,
   createIssueWorktree,
   diffAgainstBase,
-  headSha,
-  isRepositoryClean,
-  pushBranch
+  productionGitOperations,
+  type GitOperations
 } from "./git.js";
 import { runVerification } from "./verify.js";
 import {
@@ -23,7 +20,7 @@ import {
   reviewPrompt,
   specialVerificationPrompt
 } from "./prompts.js";
-import { buildPullRequestBody, insertChangelogEntry, markBacklogComplete } from "./finalize.js";
+import { applyFinalizationRecords, buildPullRequestBody, prepareFinalizationRecords, validateFinalizationRecords } from "./finalize.js";
 import { compileIssueExecutionPolicy, formatEffectivePolicy, mergePolicyFloor, strengthenPolicy } from "./workflow-requirements.js";
 import { resolveModelProfile } from "./model-policy.js";
 import { runPreflight } from "./preflight.js";
@@ -47,6 +44,9 @@ export class WorkflowRunner {
   private readonly github: GitHubPort;
   private readonly harness: CodingHarness;
   private readonly stateStore: StateStore;
+  private readonly git: GitOperations;
+  private readonly verify: typeof runVerification;
+  private readonly applyRecords: typeof applyFinalizationRecords;
 
   constructor(
     private readonly config: OrchestratorConfig,
@@ -54,11 +54,17 @@ export class WorkflowRunner {
       github?: GitHubPort;
       harness?: CodingHarness;
       stateStore?: StateStore;
+      git?: Partial<GitOperations>;
+      verify?: typeof runVerification;
+      applyRecords?: typeof applyFinalizationRecords;
     }
   ) {
     this.github = dependencies?.github ?? new GitHubClient(config.repository);
     this.harness = dependencies?.harness ?? new CodexCliHarness();
     this.stateStore = dependencies?.stateStore ?? new StateStore();
+    this.git = { ...productionGitOperations, ...dependencies?.git };
+    this.verify = dependencies?.verify ?? runVerification;
+    this.applyRecords = dependencies?.applyRecords ?? applyFinalizationRecords;
   }
 
   async runNext(options: RunnerOptions = {}): Promise<void> {
@@ -140,7 +146,7 @@ export class WorkflowRunner {
           await this.block(state, issue, `${state.blockedReason}\nThe ambiguous implementation worktree is unavailable; owner inspection or cleanup is required before retrying.`);
           return;
         }
-        if (!(await isRepositoryClean(state.worktreePath))) {
+        if (!(await this.git.isRepositoryClean(state.worktreePath))) {
           await this.block(state, issue, `${state.blockedReason}\nThe implementation worktree is still dirty. Clean it or explicitly resolve the partial changes before retrying.`);
           return;
         }
@@ -206,6 +212,10 @@ export class WorkflowRunner {
   private async continueWorkflow(state: RunState, issue: GitHubIssue, options: RunnerOptions): Promise<void> {
     state = await this.ensureWorktree(state, issue);
     if (state.state === "BLOCKED") return;
+    if (state.state === "FINALIZING") {
+      await this.finalize(state, issue);
+      return;
+    }
 
     if (state.pendingRemediationFindings?.length) {
       const remediated = await this.completePendingRemediation(state, issue, options);
@@ -259,10 +269,10 @@ export class WorkflowRunner {
     }
 
     if (!state.baseSha) {
-      state = { ...state, baseSha: await headSha(worktreePath), updatedAt: new Date().toISOString() };
+      state = { ...state, baseSha: await this.git.headSha(worktreePath), updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     }
-    const inferredPolicy = strengthenPolicy(state.policy, issue.body, await changedFilesBetween(worktreePath, `origin/${this.config.baseBranch}`, await headSha(worktreePath)));
+    const inferredPolicy = strengthenPolicy(state.policy, issue.body, await this.git.changedFilesBetween(worktreePath, `origin/${this.config.baseBranch}`, await this.git.headSha(worktreePath)));
     if (JSON.stringify(inferredPolicy.requirements) !== JSON.stringify(state.policy.requirements)) {
       state = { ...state, policy: inferredPolicy, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
@@ -279,7 +289,7 @@ export class WorkflowRunner {
 
     if (!state.execution || state.execution.status !== "COMPLETED") {
       const knownOwnerStop = state.execution?.status === "NEEDS_OWNER";
-      if (!knownOwnerStop && state.state === "IMPLEMENTING" && !(await isRepositoryClean(cwd))) {
+      if (!knownOwnerStop && state.state === "IMPLEMENTING" && !(await this.git.isRepositoryClean(cwd))) {
         await this.block(
           state,
           issue,
@@ -317,7 +327,7 @@ export class WorkflowRunner {
     }
 
     state = await this.stateStore.transition(state, "VERIFYING");
-    let verification = await runVerification(cwd, state.policy.validation ?? this.config.validation);
+    let verification = await this.verify(cwd, state.policy.validation ?? this.config.validation);
     state = { ...state, verification, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
 
@@ -341,7 +351,7 @@ export class WorkflowRunner {
     }
 
     if (!state.implementationSha) {
-      const sha = await commitAll(cwd, `Implement #${issue.number}: ${issue.title}`);
+      const sha = await this.git.commitAll(cwd, `Implement #${issue.number}: ${issue.title}`);
       state = {
         ...state,
         implementationSha: sha,
@@ -387,7 +397,7 @@ export class WorkflowRunner {
     }
 
     state = await this.stateStore.transition(state, "VERIFYING");
-    const verification = await runVerification(cwd, state.policy.validation ?? this.config.validation);
+    const verification = await this.verify(cwd, state.policy.validation ?? this.config.validation);
     state = { ...state, verification, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
     if (!verification.passed) {
@@ -395,7 +405,7 @@ export class WorkflowRunner {
       return null;
     }
 
-    const sha = await commitAll(cwd, `Address #${issue.number} review and verification findings`);
+    const sha = await this.git.commitAll(cwd, `Address #${issue.number} review and verification findings`);
     state = {
       ...state,
       implementationSha: sha,
@@ -416,8 +426,8 @@ export class WorkflowRunner {
     const cwd = state.worktreePath!;
 
     while (true) {
-      const sha = await headSha(cwd);
-      const changedFiles = await changedFilesBetween(cwd, `origin/${this.config.baseBranch}`, sha);
+      const sha = await this.git.headSha(cwd);
+      const changedFiles = await this.git.changedFilesBetween(cwd, `origin/${this.config.baseBranch}`, sha);
       const kinds = requiredSpecialVerifications(state, issue, changedFiles);
       const failures: ReviewFinding[] = [];
 
@@ -441,7 +451,7 @@ export class WorkflowRunner {
           this.profile(modelRoleForVerification(kind), state)
         );
 
-        if (!(await isRepositoryClean(cwd))) {
+        if (!(await this.git.isRepositoryClean(cwd))) {
           await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
           return null;
         }
@@ -499,14 +509,14 @@ export class WorkflowRunner {
     if (state.policy.requirements.freshIndependentReview) kinds.push("independent");
     if (state.policy.requirements.adversarialSecurityReview) kinds.push("security");
     if (!kinds.length) {
-      state = { ...state, reviewedSha: await headSha(state.worktreePath!), updatedAt: new Date().toISOString() };
+      state = { ...state, reviewedSha: await this.git.headSha(state.worktreePath!), updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
       return state;
     }
 
     while (true) {
       const cwd = state.worktreePath!;
-      const sha = await headSha(cwd);
+      const sha = await this.git.headSha(cwd);
       const diff = await diffAgainstBase(cwd, this.config.baseBranch);
       const actionable: ReviewFinding[] = [];
 
@@ -531,7 +541,7 @@ export class WorkflowRunner {
           this.profile(kind === "security" ? "security-review" : "independent-review", state)
         );
 
-        if (!(await isRepositoryClean(cwd))) {
+        if (!(await this.git.isRepositoryClean(cwd))) {
           await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
           return null;
         }
@@ -578,70 +588,116 @@ export class WorkflowRunner {
 
   private async finalize(state: RunState, issue: GitHubIssue): Promise<void> {
     const cwd = state.worktreePath!;
-    state = await this.stateStore.transition(state, "FINAL_VERIFY");
-    const verification = await runVerification(cwd, state.policy.validation ?? this.config.validation);
-    state = { ...state, verification, updatedAt: new Date().toISOString() };
-    await this.stateStore.save(state);
-    if (!verification.passed) {
-      await this.block(state, issue, "Final deterministic verification failed. The reviewed commit is no longer eligible for publication.");
-      return;
+    let verification = state.verification;
+    if (!state.finalSha) {
+      state = await this.stateStore.transition(state, "FINAL_VERIFY");
+      verification = await this.verify(cwd, state.policy.validation ?? this.config.validation);
+      state = { ...state, verification, updatedAt: new Date().toISOString() };
+      await this.stateStore.save(state);
+      if (!verification.passed) {
+        await this.block(state, issue, "Final deterministic verification failed. The reviewed commit is no longer eligible for publication.");
+        return;
+      }
+
+      state = await this.stateStore.transition(state, "FINALIZING");
+      const currentSha = await this.git.headSha(cwd);
+      const allowed = new Set([this.config.backlogPath, this.config.changelogPath]);
+      const dirtyFiles = await this.git.workingTreeFiles(cwd);
+      const unexpectedDirty = dirtyFiles.filter((file) => !allowed.has(file));
+      if (unexpectedDirty.length) {
+        await this.block(state, issue, `Finalization found unexpected worktree changes: ${unexpectedDirty.join(", ")}`);
+        return;
+      }
+
+      let finalSha: string;
+      if (currentSha === state.reviewedSha) {
+        const findings = currentFindings(state, currentSha);
+        const records = await prepareFinalizationRecords({
+          repositoryPath: cwd,
+          backlogPath: this.config.backlogPath,
+          changelogPath: this.config.changelogPath,
+          repository: this.config.repository,
+          issueNumber: issue.number,
+          issueTitle: issue.title,
+          execution: state.execution!,
+          verification,
+          reviewCycle: state.reviewCycle,
+          findings,
+          reviewsRequired: state.policy.requirements.freshIndependentReview || state.policy.requirements.adversarialSecurityReview,
+          workflowRequirements: state.policy.requirements,
+          historyDate: state.createdAt.slice(0, 10)
+        });
+        await this.applyRecords(records);
+        finalSha = await this.git.isRepositoryClean(cwd) ? currentSha : await this.git.commitAll(cwd, `Finalize #${issue.number}: ${issue.title}`);
+      } else {
+        const parent = await this.git.parentSha(cwd, "HEAD");
+        const files = await this.git.changedFilesBetween(cwd, state.reviewedSha!, currentSha);
+        const unexpected = files.filter((file) => !allowed.has(file));
+        if (parent !== state.reviewedSha || unexpected.length || !(await this.git.isRepositoryClean(cwd))) {
+          await this.block(state, issue, `Cannot reconcile finalization safely: expected one clean commit from reviewed SHA ${state.reviewedSha} changing only ${[...allowed].join(" and ")}; found parent ${parent ?? "none"}, files ${files.join(", ") || "none"}.`);
+          return;
+        }
+        let recoveredRecords;
+        try {
+          recoveredRecords = await prepareFinalizationRecords({
+            repositoryPath: cwd,
+            backlogPath: this.config.backlogPath,
+            changelogPath: this.config.changelogPath,
+            repository: this.config.repository,
+            issueNumber: issue.number,
+            issueTitle: issue.title,
+            execution: state.execution!,
+            verification,
+            reviewCycle: state.reviewCycle,
+            findings: currentFindings(state, state.reviewedSha!),
+            reviewsRequired: state.policy.requirements.freshIndependentReview || state.policy.requirements.adversarialSecurityReview,
+            workflowRequirements: state.policy.requirements,
+            historyDate: state.createdAt.slice(0, 10),
+            sourceBacklog: await this.git.fileAtCommit(cwd, state.reviewedSha!, this.config.backlogPath),
+            sourceChangelog: await this.git.fileAtCommit(cwd, state.reviewedSha!, this.config.changelogPath)
+          });
+          await validateFinalizationRecords(recoveredRecords);
+        } catch (error) {
+          await this.block(state, issue, `Recovered finalization commit content is not the expected validated record update: ${errorMessage(error)}`);
+          return;
+        }
+        finalSha = currentSha;
+      }
+
+      const finalParent = finalSha === state.reviewedSha ? null : await this.git.parentSha(cwd, finalSha);
+      const finalFiles = finalSha === state.reviewedSha ? [] : await this.git.changedFilesBetween(cwd, state.reviewedSha!, finalSha);
+      if (finalSha !== state.reviewedSha && (finalParent !== state.reviewedSha || finalFiles.some((file) => !allowed.has(file)))) {
+        await this.block(state, issue, `Finalization commit ${finalSha} does not match the reviewed SHA and allowed-record boundary.`);
+        return;
+      }
+      // Persist this checkpoint before push so an interrupted push retries this exact SHA.
+      state = { ...state, finalSha, updatedAt: new Date().toISOString() };
+      await this.stateStore.save(state);
+    } else {
+      const currentSha = await this.git.headSha(cwd);
+      if (currentSha !== state.finalSha || !(await this.git.isRepositoryClean(cwd))) {
+        await this.block(state, issue, `Saved finalization SHA ${state.finalSha} does not match a clean implementation worktree at ${currentSha}.`);
+        return;
+      }
+      verification = state.verification;
     }
 
-    state = await this.stateStore.transition(state, "FINALIZING");
-    const currentSha = await headSha(cwd);
-    if (state.reviewedSha !== currentSha) {
-      await this.block(state, issue, "The worktree HEAD changed after the required review boundary. Refusing to finalize unreviewed implementation code.");
+    if (!verification) {
+      await this.block(state, issue, "Finalization has no persisted verification evidence.");
       return;
     }
-
-    const findings = currentFindings(state, currentSha);
-    await markBacklogComplete(cwd, this.config.backlogPath, issue.number);
-    await insertChangelogEntry({
-      repositoryPath: cwd,
-      changelogPath: this.config.changelogPath,
-      repository: this.config.repository,
-      issueNumber: issue.number,
-      issueTitle: issue.title,
-      execution: state.execution!,
-      verification,
-      reviewCycle: state.reviewCycle,
-      findings,
-      reviewsRequired: state.policy.requirements.freshIndependentReview || state.policy.requirements.adversarialSecurityReview
-    });
-
-    const finalSha = await commitAll(cwd, `Finalize #${issue.number}: ${issue.title}`);
-    const finalizationFiles = await changedFilesBetween(cwd, currentSha, finalSha);
-    const allowed = new Set([this.config.backlogPath, this.config.changelogPath]);
-    const unexpected = finalizationFiles.filter((file) => !allowed.has(file));
-    if (unexpected.length) {
-      await this.block(state, issue, `Finalization changed files outside the allowed project records: ${unexpected.join(", ")}`);
-      return;
-    }
-
-    state = { ...state, finalSha, updatedAt: new Date().toISOString() };
-    await this.stateStore.save(state);
-    await pushBranch(cwd, state.branch);
-
+    await this.git.pushBranch(cwd, state.branch);
+    const findings = currentFindings(state, state.reviewedSha!);
     const existingPr = await this.github.findOpenPullRequestForIssue(issue.number);
     const pr = existingPr ?? await this.github.createPullRequest({
       title: issue.title,
       head: state.branch,
       base: this.config.baseBranch,
-      body: buildPullRequestBody({
-        issueNumber: issue.number,
-        execution: state.execution!,
-        verification,
-        findings,
-        workflowRequirements: state.policy.requirements
-      })
+      body: buildPullRequestBody({ issueNumber: issue.number, execution: state.execution!, verification, findings, workflowRequirements: state.policy.requirements })
     });
-
     state = { ...state, pullRequest: pr, updatedAt: new Date().toISOString() };
     state = await this.stateStore.transition(state, "READY_TO_MERGE");
-    await this.github.comment(
-      issue.number,
-      `Implementation is complete and the required workflow gates pass. PR #${pr.number} is ready for owner review and merge: ${pr.url}`
-    );
+    await this.github.comment(issue.number, `Implementation is complete and the required workflow gates pass. PR #${pr.number} is ready for owner review and merge: ${pr.url}`);
   }
 
   private async requestOwnerDecision(

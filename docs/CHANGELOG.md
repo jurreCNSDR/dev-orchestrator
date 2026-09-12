@@ -6,6 +6,7 @@ Keep entries concise and outcome-focused. Do not turn this into a second backlog
 
 ## Unreleased
 
+- Hardened finalization and resume so verification, repository-record updates, exact finalization commits, non-force pushes and PR publication are crash-safe and idempotent.
 - Added repository workflow defaults and effective policy compilation with issue overrides, conservative inference, per-field provenance, validation visibility, CLI inspection, and monotonic resume behavior.
 - Added interactive issue refinement with read-only repository inspection, structured implementation-ready issue proposals, evidence/questions/split recommendations, explicit approval, stale-body protection and workflow-policy weakening guards.
 - Added explicit GitHub issue execution with `run <issue>`, while preserving backlog mode via `run --backlog` and the no-target alias.

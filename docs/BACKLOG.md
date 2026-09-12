@@ -49,13 +49,13 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 
 ## Operator workflow
 
-- [ ] #3 — Support running an explicitly selected GitHub issue
+- [x] #3 — Support running an explicitly selected GitHub issue
 - [x] #4 — Add interactive issue refinement before implementation
 
 ## Reliability
 
 - [x] #5 — Make run status and recovery operator-friendly
-- [ ] #6 — Harden crash-safe finalization and resume behavior
+- [x] #6 — Harden crash-safe finalization and resume behavior
 
 ## Release validation
 

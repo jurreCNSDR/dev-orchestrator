@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { insertChangelogEntry, markBacklogComplete } from "../src/finalize.js";
+import { insertChangelogEntry, markBacklogComplete, prepareFinalizationRecords, applyFinalizationRecords } from "../src/finalize.js";
 
 const dirs: string[] = [];
 
@@ -58,5 +58,69 @@ describe("finalization", () => {
     expect(result).toContain("`pnpm test`");
     expect(result).toContain("No unresolved in-scope findings remain.");
     expect(result.match(/issues\/8/g)).toHaveLength(1);
+  });
+
+  it("validates public history before mutating either project record", async () => {
+    const dir = await tempDir();
+    const backlog = "# Backlog\n\n- [ ] #8 — First\n";
+    const changelog = "# Changelog\n\n## Unreleased\n";
+    await writeFile(join(dir, "BACKLOG.md"), backlog, "utf8");
+    await writeFile(join(dir, "CHANGELOG.md"), changelog, "utf8");
+
+    await expect(prepareFinalizationRecords({
+      repositoryPath: dir,
+      backlogPath: "BACKLOG.md",
+      changelogPath: "CHANGELOG.md",
+      repository: "owner/repo",
+      issueNumber: 8,
+      issueTitle: "First",
+      execution: { status: "COMPLETED", summary: "Implemented by Codex.", validation: [], risks: [] },
+      verification: { passed: true, checks: [] },
+      reviewCycle: 0,
+      findings: [],
+      reviewsRequired: true
+    })).rejects.toThrow("forbidden internal attribution");
+
+    expect(await readFile(join(dir, "BACKLOG.md"), "utf8")).toBe(backlog);
+    expect(await readFile(join(dir, "CHANGELOG.md"), "utf8")).toBe(changelog);
+
+    const records = await prepareFinalizationRecords({
+      repositoryPath: dir,
+      backlogPath: "BACKLOG.md",
+      changelogPath: "CHANGELOG.md",
+      repository: "owner/repo",
+      issueNumber: 8,
+      issueTitle: "First",
+      execution: { status: "COMPLETED", summary: "Implemented the requested behavior.", validation: [], risks: [] },
+      verification: { passed: true, checks: [] },
+      reviewCycle: 0,
+      findings: [],
+      reviewsRequired: true
+    });
+    await applyFinalizationRecords(records);
+    expect(await readFile(join(dir, "BACKLOG.md"), "utf8")).toContain("- [x] #8 — First");
+  });
+
+  it("rejects an owner edit made after record preparation", async () => {
+    const dir = await tempDir();
+    await writeFile(join(dir, "BACKLOG.md"), "# Backlog\n\n- [ ] #8 — First\n", "utf8");
+    await writeFile(join(dir, "CHANGELOG.md"), "# Changelog\n\n## Unreleased\n", "utf8");
+    const records = await prepareFinalizationRecords({
+      repositoryPath: dir,
+      backlogPath: "BACKLOG.md",
+      changelogPath: "CHANGELOG.md",
+      repository: "owner/repo",
+      issueNumber: 8,
+      issueTitle: "First",
+      execution: { status: "COMPLETED", summary: "Delivered the requested behavior.", validation: [], risks: [] },
+      verification: { passed: true, checks: [] },
+      reviewCycle: 0,
+      findings: [],
+      reviewsRequired: true
+    });
+    await writeFile(join(dir, "BACKLOG.md"), "# Backlog\n\nOwner edit\n- [ ] #8 — First\n", "utf8");
+
+    await expect(applyFinalizationRecords(records)).rejects.toThrow("refusing to overwrite");
+    expect(await readFile(join(dir, "BACKLOG.md"), "utf8")).toContain("Owner edit");
   });
 });
