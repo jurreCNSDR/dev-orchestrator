@@ -11,6 +11,7 @@ import type {
   ExecutionResult,
   PlanResult,
   ReviewResult,
+  RefinementResult,
   RunState,
   SpecialVerificationResult,
   WorkflowState
@@ -209,6 +210,10 @@ class FakeHarness {
   private reviewCalls = 0;
 
   constructor(private readonly options: { reviewDefectFirst?: boolean; planNeedsOwner?: boolean } = {}) {}
+
+  async refine(): Promise<RefinementResult> {
+    throw new Error("refinement is not used by workflow tests");
+  }
 
   async plan(): Promise<PlanResult> {
     this.calls.push("plan");

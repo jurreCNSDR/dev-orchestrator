@@ -25,6 +25,42 @@ export function parseIssueExecutionPolicy(issueBody: string): IssueExecutionPoli
   };
 }
 
+/**
+ * Refinement may clarify policy, but it must never make an existing safety gate
+ * less strict. Callers should reject the refinement and require a separate
+ * owner-authorized policy change when this returns any findings.
+ */
+export function findWorkflowPolicyWeakenings(originalBody: string, proposedBody: string): string[] {
+  const original = parseWorkflowRequirements(originalBody);
+  const proposed = parseWorkflowRequirements(proposedBody);
+  const weakenings: string[] = [];
+
+  const booleanRequirements: Array<keyof WorkflowRequirements> = [
+    "ownerDecisionFirst",
+    "freshIndependentReview",
+    "adversarialSecurityReview",
+    "productionCredentialsRequired",
+    "ownerMergeRequired"
+  ];
+  for (const requirement of booleanRequirements) {
+    if (original[requirement] && !proposed[requirement]) weakenings.push(requirement);
+  }
+
+  const modeRequirements: Array<keyof WorkflowRequirements> = [
+    "browserVerification",
+    "migrationVerification",
+    "externalServiceVerification"
+  ];
+  for (const requirement of modeRequirements) {
+    const originalMode = original[requirement] as WorkflowRequirementMode;
+    const proposedMode = proposed[requirement] as WorkflowRequirementMode;
+    if (modeStrength(proposedMode) < modeStrength(originalMode)) {
+      weakenings.push(requirement);
+    }
+  }
+  return weakenings;
+}
+
 export function parseWorkflowRequirements(issueBody: string): WorkflowRequirements {
   const section = getSection(issueBody, /^workflow requirements$/i);
   if (!section) return { ...DEFAULTS };
@@ -82,17 +118,23 @@ export function parseRisk(issueBody: string): IssueRisk {
 function getSection(markdown: string, heading: RegExp): string | null {
   const lines = markdown.split(/\r?\n/);
   const start = lines.findIndex((line) => {
-    const match = line.match(/^##\s+(.+?)\s*$/);
+    const match = line.match(/^#{1,6}\s+(.+?)\s*$/);
     return match ? heading.test(match[1].trim()) : false;
   });
   if (start < 0) return null;
 
   const body: string[] = [];
   for (let index = start + 1; index < lines.length; index += 1) {
-    if (/^##\s+/.test(lines[index])) break;
+    if (/^#{1,6}\s+/.test(lines[index])) break;
     body.push(lines[index]);
   }
   return body.join("\n").trim();
+}
+
+function modeStrength(value: WorkflowRequirementMode): number {
+  if (value === "yes") return 2;
+  if (value === "conditional") return 1;
+  return 0;
 }
 
 function normalizeLabel(value: string): string {

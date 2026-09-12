@@ -13,7 +13,8 @@ const ModelRole = z.enum([
   "security-review",
   "browser-verification",
   "migration-verification",
-  "external-service-verification"
+  "external-service-verification",
+  "refine"
 ]);
 
 const ConfigSchema = z.object({

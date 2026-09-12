@@ -19,3 +19,22 @@ export function parseRunArguments(args: string[]): number | undefined {
   }
   return issueNumber;
 }
+
+export function parseRefineArguments(args: string[]): number {
+  const positional: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--config") {
+      if (!args[index + 1] || args[index + 1]!.startsWith("--")) throw new Error("--config requires a path.");
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--")) throw new Error(`Unexpected refine option: ${arg}`);
+    positional.push(arg);
+  }
+  if (positional.length !== 1) throw new Error("refine requires exactly one issue number.");
+  if (!/^\d+$/.test(positional[0]!)) throw new Error("Issue number must be a positive decimal integer.");
+  const issueNumber = Number(positional[0]);
+  if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error("Issue number must be a positive decimal integer.");
+  return issueNumber;
+}

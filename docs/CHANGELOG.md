@@ -6,6 +6,7 @@ Keep entries concise and outcome-focused. Do not turn this into a second backlog
 
 ## Unreleased
 
+- Added interactive issue refinement with read-only repository inspection, structured implementation-ready issue proposals, evidence/questions/split recommendations, explicit approval, stale-body protection and workflow-policy weakening guards.
 - Added explicit GitHub issue execution with `run <issue>`, while preserving backlog mode via `run --backlog` and the no-target alias.
 - Reset the repository contract around the v0.0.1 product, architecture and execution backlog.
 - Established the reproducible v0.0.1 repository baseline with pnpm 10.15.1 pinned in package metadata, CI and setup guidance, plus linting and CI validation.

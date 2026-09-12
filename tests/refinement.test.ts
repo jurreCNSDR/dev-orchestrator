@@ -1,0 +1,232 @@
+import { describe, expect, it, vi } from "vitest";
+import { readFile, writeFile } from "node:fs/promises";
+
+vi.mock("execa", () => ({
+  execa: vi.fn(async (_command: string, args: string[]) => {
+    const outputPath = args[args.indexOf("--output-last-message") + 1]!;
+    await writeFile(outputPath, JSON.stringify({
+      status: "READY",
+      proposedBody: body,
+      questions: [],
+      evidence: ["Read AGENTS.md"]
+    }), "utf8");
+  })
+}));
+import { refineIssue } from "../src/refinement.js";
+import { validateRefinementResult } from "../src/harness.js";
+import type { GitHubIssue, GitHubPort } from "../src/github.js";
+import type { CodingHarness } from "../src/harness.js";
+import type { OrchestratorConfig } from "../src/config.js";
+import type { RefinementResult } from "../src/types.js";
+import { CodexCliHarness } from "../src/harness.js";
+import { findWorkflowPolicyWeakenings } from "../src/workflow-requirements.js";
+
+const body = `# Phase
+v0.0.1
+
+# Goal
+Make the issue ready.
+
+# Why now
+The workflow needs it.
+
+# Relevant repo docs
+- AGENTS.md
+
+# Acceptance criteria
+- The behavior is covered.
+
+# Out of scope
+- Unrelated work.
+
+# Dependencies / blocked by
+- None.
+
+# Risk
+Low.
+
+# Verification requirements
+- Run tests.
+
+# Workflow requirements
+- Fresh independent review.
+`;
+
+const config = {
+  repository: "owner/repo",
+  repositoryPath: ".",
+  backlogPath: "docs/BACKLOG.md",
+  changelogPath: "docs/CHANGELOG.md",
+  baseBranch: "main",
+  maxReviewCycles: 2,
+  maxVerificationRemediations: 1,
+  validation: [],
+  preflight: { requiredEnv: [], commands: [] },
+  modelPolicy: {}
+} satisfies OrchestratorConfig;
+
+class FakeGitHub implements GitHubPort {
+  readonly issue: GitHubIssue = { number: 42, title: "Original title", body: "rough body", state: "open" };
+  updates: Array<{ number: number; body: string }> = [];
+  bodiesOnFetch: string[] = [];
+
+  async getIssue(): Promise<GitHubIssue> {
+    const body = this.bodiesOnFetch.shift() ?? this.issue.body;
+    return { ...this.issue, body };
+  }
+  async updateIssue(number: number, input: { body: string }): Promise<void> {
+    this.updates.push({ number, body: input.body });
+  }
+  async comment(): Promise<void> {}
+  async latestDecision(): Promise<string | null> { return null; }
+  async findOpenPullRequestForIssue(): Promise<null> { return null; }
+  async createPullRequest(): Promise<{ number: number; url: string }> {
+    throw new Error("not used");
+  }
+}
+
+class FakeHarness implements CodingHarness {
+  constructor(private readonly result: RefinementResult) {}
+  async refine(): Promise<RefinementResult> { return this.result; }
+  async plan(): Promise<never> { throw new Error("not used"); }
+  async implement(): Promise<never> { throw new Error("not used"); }
+  async review(): Promise<never> { throw new Error("not used"); }
+  async remediate(): Promise<never> { throw new Error("not used"); }
+  async verify(): Promise<never> { throw new Error("not used"); }
+}
+
+describe("issue refinement", () => {
+  it("updates only the body after explicit approval", async () => {
+    const github = new FakeGitHub();
+    const repositoryFileBefore = await readFile("README.md");
+    const result = await refineIssue(config, 42, {
+      github,
+      harness: new FakeHarness({ status: "READY", proposedBody: body, questions: [], evidence: ["Read AGENTS.md"] }),
+      confirm: async () => true,
+      write: () => undefined
+    });
+
+    expect(result.applied).toBe(true);
+    expect(github.updates).toEqual([{ number: 42, body }]);
+    expect(github.issue.title).toBe("Original title");
+    expect(await readFile("README.md")).toEqual(repositoryFileBefore);
+  });
+
+  it("aborts when the issue body changed after confirmation", async () => {
+    const github = new FakeGitHub();
+    github.bodiesOnFetch = ["rough body", "owner changed body"];
+    const result = await refineIssue(config, 42, {
+      github,
+      harness: new FakeHarness({ status: "READY", proposedBody: body, questions: [], evidence: [] }),
+      confirm: async () => true,
+      write: () => undefined
+    });
+
+    expect(result.applied).toBe(false);
+    expect(github.updates).toHaveLength(0);
+    expect(result.issue.body).toBe("owner changed body");
+  });
+
+  it("does not mutate on decline or unresolved refinement", async () => {
+    const declinedGithub = new FakeGitHub();
+    const declined = await refineIssue(config, 42, {
+      github: declinedGithub,
+      harness: new FakeHarness({ status: "READY", proposedBody: body, questions: [], evidence: [] }),
+      confirm: async () => false,
+      write: () => undefined
+    });
+    expect(declined.applied).toBe(false);
+    expect(declinedGithub.updates).toHaveLength(0);
+
+    const unresolvedGithub = new FakeGitHub();
+    const unresolved = await refineIssue(config, 42, {
+      github: unresolvedGithub,
+      harness: new FakeHarness({
+        status: "NEEDS_OWNER",
+        proposedBody: body,
+        questions: [{ question: "Which option?", recommendation: "Use A." }],
+        evidence: ["The repository leaves this open."]
+      }),
+      confirm: async () => { throw new Error("must not prompt"); },
+      write: () => undefined
+    });
+    expect(unresolved.applied).toBe(false);
+    expect(unresolvedGithub.updates).toHaveLength(0);
+  });
+
+  it("rejects malformed proposed bodies before preview", () => {
+    expect(() => validateRefinementResult({
+      status: "READY",
+      proposedBody: "# Goal\nIncomplete",
+      questions: [],
+      evidence: []
+    })).toThrow("missing required section");
+  });
+
+  it("rejects a proposed reduction of explicit workflow requirements before preview", async () => {
+    const github = new FakeGitHub();
+    const originalBody = body.replace(
+      "# Workflow requirements\n- Fresh independent review.",
+      "## Workflow requirements\n- Fresh independent review: Yes\n- Owner merge required: Yes"
+    );
+    github.issue.body = originalBody;
+    const weakenedBody = body.replace(
+      "# Workflow requirements\n- Fresh independent review.",
+      "## Workflow requirements\n- Fresh independent review: No\n- Owner merge required: No"
+    );
+
+    await expect(refineIssue(config, 42, {
+      github,
+      harness: new FakeHarness({ status: "READY", proposedBody: weakenedBody, questions: [], evidence: [] }),
+      confirm: async () => { throw new Error("must not prompt"); },
+      write: () => undefined
+    })).rejects.toThrow("weakens explicit workflow requirements");
+    expect(github.updates).toHaveLength(0);
+    expect(findWorkflowPolicyWeakenings(originalBody, weakenedBody)).toEqual([
+      "freshIndependentReview",
+      "ownerMergeRequired"
+    ]);
+  });
+
+  it("shows split recommendations without allowing mutation", async () => {
+    const github = new FakeGitHub();
+    const output: string[] = [];
+    const result = await refineIssue(config, 42, {
+      github,
+      harness: new FakeHarness({
+        status: "SPLIT_RECOMMENDED",
+        proposedBody: body,
+        questions: [],
+        evidence: ["Two independently valuable outcomes were found."],
+        splitRecommendation: {
+          rationale: "Separate the prerequisite from the feature.",
+          proposedSlices: ["Prerequisite", "Feature"],
+          prerequisites: ["Prerequisite"]
+        }
+      }),
+      confirm: async () => { throw new Error("must not prompt"); },
+      write: (line) => output.push(line)
+    });
+
+    expect(result.applied).toBe(false);
+    expect(github.updates).toHaveLength(0);
+    expect(output.join("\n")).toContain("Separate the prerequisite from the feature.");
+  });
+
+  it("invokes the real Codex refinement operation with read-only sandbox access", async () => {
+    const harness = new CodexCliHarness();
+    const result = await harness.refine("/tmp/target", "refine", {
+      budgetClass: "balanced",
+      model: "test-model",
+      reasoningEffort: "medium"
+    });
+
+    const { execa } = await import("execa");
+    expect(execa).toHaveBeenCalledWith(
+      "codex",
+      expect.arrayContaining(["exec", "--sandbox", "read-only"]),
+      expect.objectContaining({ cwd: "/tmp/target" })
+    );
+    expect(result.status).toBe("READY");
+  });
+});

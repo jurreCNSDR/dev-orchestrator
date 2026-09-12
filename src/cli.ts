@@ -3,15 +3,29 @@ import { loadConfig } from "./config.js";
 import { WorkflowRunner } from "./runner.js";
 import { StateStore } from "./state.js";
 import { parseRunArguments } from "./cli-args.js";
+import { parseRefineArguments } from "./cli-args.js";
+import { GitHubClient } from "./github.js";
+import { CodexCliHarness } from "./harness.js";
+import { refineIssue } from "./refinement.js";
 
 async function main(): Promise<void> {
   const [command = "help", ...args] = process.argv.slice(2);
   const runTarget = command === "run" ? parseRunArguments(args) : undefined;
+  const refineTarget = command === "refine" ? parseRefineArguments(args) : undefined;
   const configPath = valueAfter(args, "--config") ?? "workflow.yml";
 
   if (command === "status") {
     const state = await new StateStore().load();
     console.log(state ? JSON.stringify(state, null, 2) : "No saved workflow run.");
+    return;
+  }
+
+  if (command === "refine") {
+    const config = await loadConfig(configPath);
+    await refineIssue(config, refineTarget!, {
+      github: new GitHubClient(config.repository),
+      harness: new CodexCliHarness()
+    });
     return;
   }
 
@@ -35,6 +49,7 @@ async function main(): Promise<void> {
   console.log(`dev-orchestrator
 
 Commands:
+  pnpm dev -- refine <issue> [--config workflow.yml]
   pnpm dev -- run <issue> [--watch] [--config workflow.yml]
   pnpm dev -- run --backlog [--watch] [--config workflow.yml]
   pnpm dev -- run [--watch] [--config workflow.yml]  (backwards-compatible backlog alias)

@@ -142,6 +142,7 @@ export interface SpecialVerificationRecord {
 }
 
 export type ModelRole =
+  | "refine"
   | "plan"
   | "implement"
   | "remediate"
@@ -158,6 +159,25 @@ export interface ModelInvocationProfile {
   budgetClass: ModelBudgetClass;
   model?: string;
   reasoningEffort: ReasoningEffort;
+}
+
+export interface RefinementQuestion {
+  question: string;
+  recommendation: string;
+}
+
+export interface RefinementSplitRecommendation {
+  rationale: string;
+  proposedSlices: string[];
+  prerequisites?: string[];
+}
+
+export interface RefinementResult {
+  status: "READY" | "NEEDS_OWNER" | "SPLIT_RECOMMENDED";
+  proposedBody: string;
+  questions: RefinementQuestion[];
+  evidence: string[];
+  splitRecommendation?: RefinementSplitRecommendation;
 }
 
 export interface RunState {

@@ -7,6 +7,35 @@ import type {
   SpecialVerificationKind
 } from "./types.js";
 
+export function refinementPrompt(input: {
+  issueNumber: number;
+  issueTitle: string;
+  issueBody: string;
+}): string {
+  return `Refine GitHub issue #${input.issueNumber}: ${input.issueTitle}.
+
+Inspect the target repository before asking questions. Read AGENTS.md, relevant product/architecture/security/design docs, docs/BACKLOG.md, current implementation and relevant tests. Do not edit files, create issues, change backlog ordering, or implement work.
+
+Current issue body:
+${input.issueBody || "(empty)"}
+
+Produce an implementation-ready replacement body and concise repository-grounded evidence. Ask only unresolved material questions; include a recommendation for each. Recommend SPLIT_RECOMMENDED when the issue contains multiple independently valuable outcomes, an unapproved prerequisite, or cannot be safely bounded as one issue. NEEDS_OWNER is for material unresolved decisions that must be answered before this issue is ready. READY is allowed only when no material questions remain and no split is needed.
+
+The proposedBody must contain these Markdown sections exactly by heading name:
+Phase
+Goal
+Why now
+Relevant repo docs
+Acceptance criteria
+Out of scope
+Dependencies / blocked by
+Risk
+Verification requirements
+Workflow requirements
+
+Preserve the issue's intent, title-independent scope, and repository conventions. Do not invent roadmap changes. Return JSON only matching the requested schema.`;
+}
+
 export function planPrompt(input: {
   issueNumber: number;
   issueTitle: string;

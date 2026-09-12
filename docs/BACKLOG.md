@@ -50,7 +50,7 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 ## Operator workflow
 
 - [ ] #3 — Support running an explicitly selected GitHub issue
-- [ ] #4 — Add interactive issue refinement before implementation
+- [x] #4 — Add interactive issue refinement before implementation
 
 ## Reliability
 

@@ -7,6 +7,7 @@ import type {
   ExecutionResult,
   ModelInvocationProfile,
   PlanResult,
+  RefinementResult,
   ReviewResult,
   SpecialVerificationResult
 } from "./types.js";
@@ -71,10 +72,41 @@ const SpecialVerificationSchema = z.object({
   findings: z.array(FindingSchema)
 });
 
+const RefinementSchema = z.object({
+  status: z.enum(["READY", "NEEDS_OWNER", "SPLIT_RECOMMENDED"]),
+  proposedBody: z.string().min(1),
+  questions: z.array(z.object({ question: z.string().min(1), recommendation: z.string().min(1) })),
+  evidence: z.array(z.string().min(1)),
+  splitRecommendation: z.object({
+    rationale: z.string().min(1),
+    proposedSlices: z.array(z.string().min(1)).min(1),
+    prerequisites: z.array(z.string().min(1)).optional()
+  }).optional()
+}).superRefine((value, ctx) => {
+  const requiredSections = [
+    "Phase", "Goal", "Why now", "Relevant repo docs", "Acceptance criteria",
+    "Out of scope", "Dependencies / blocked by", "Risk", "Verification requirements",
+    "Workflow requirements"
+  ];
+  for (const section of requiredSections) {
+    if (!new RegExp(`^#{1,6}\\s*${section.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}(?:\\s|$)`, "im").test(value.proposedBody)) {
+      ctx.addIssue({ code: "custom", message: `proposedBody is missing required section: ${section}`, path: ["proposedBody"] });
+    }
+  }
+  if (value.status === "SPLIT_RECOMMENDED" && !value.splitRecommendation) {
+    ctx.addIssue({ code: "custom", message: "SPLIT_RECOMMENDED requires splitRecommendation" });
+  }
+});
+
+export function validateRefinementResult(value: unknown): RefinementResult {
+  return RefinementSchema.parse(value);
+}
+
 type Schema = z.ZodTypeAny;
 type SandboxMode = "read-only" | "workspace-write";
 
 export interface CodingHarness {
+  refine(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<RefinementResult>;
   plan(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<PlanResult>;
   implement(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<ExecutionResult>;
   review(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<ReviewResult>;
@@ -83,6 +115,10 @@ export interface CodingHarness {
 }
 
 export class CodexCliHarness implements CodingHarness {
+  async refine(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<RefinementResult> {
+    return this.runStructured(cwd, prompt, RefinementSchema, "read-only", profile) as Promise<RefinementResult>;
+  }
+
   async plan(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<PlanResult> {
     return this.runStructured(cwd, prompt, PlanSchema, "read-only", profile) as Promise<PlanResult>;
   }

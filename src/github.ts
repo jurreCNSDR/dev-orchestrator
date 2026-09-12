@@ -9,6 +9,7 @@ export interface GitHubIssue {
 
 export interface GitHubPort {
   getIssue(issueNumber: number): Promise<GitHubIssue>;
+  updateIssue?(issueNumber: number, input: { body: string }): Promise<void>;
   comment(issueNumber: number, body: string): Promise<void>;
   latestDecision(issueNumber: number, sinceIso?: string): Promise<string | null>;
   findOpenPullRequestForIssue(issueNumber: number): Promise<{ number: number; url: string } | null>;
@@ -55,6 +56,15 @@ export class GitHubClient implements GitHubPort {
       repo: this.repo,
       issue_number: issueNumber,
       body
+    });
+  }
+
+  async updateIssue(issueNumber: number, input: { body: string }): Promise<void> {
+    await this.octokit.issues.update({
+      owner: this.owner,
+      repo: this.repo,
+      issue_number: issueNumber,
+      body: input.body
     });
   }
 

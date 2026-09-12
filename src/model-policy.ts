@@ -17,6 +17,7 @@ export interface ModelPolicyConfig {
 }
 
 const DEFAULT_ROLE_BUDGETS: Record<ModelRole, ModelBudgetClass> = {
+  refine: "balanced",
   plan: "balanced",
   implement: "coding",
   remediate: "coding",
