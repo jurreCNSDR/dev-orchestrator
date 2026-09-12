@@ -4,7 +4,7 @@ import type { OrchestratorConfig } from "./config.js";
 import type { GitHubIssue, GitHubPort } from "./github.js";
 import type { CodingHarness } from "./harness.js";
 import { refinementPrompt } from "./prompts.js";
-import { findWorkflowPolicyWeakenings, parseIssueExecutionPolicy } from "./workflow-requirements.js";
+import { compileIssueExecutionPolicy, findWorkflowPolicyWeakenings } from "./workflow-requirements.js";
 import { resolveModelProfile } from "./model-policy.js";
 import { validateRefinementResult } from "./harness.js";
 import type { RefinementResult } from "./types.js";
@@ -31,7 +31,7 @@ export async function refineIssue(
   const issue = await dependencies.github.getIssue(issueNumber);
   if (!dependencies.harness.refine) throw new Error("The configured harness does not support issue refinement.");
 
-  const policy = parseIssueExecutionPolicy(issue.body);
+  const policy = compileIssueExecutionPolicy(issue.body, config);
   const result = validateRefinementResult(await dependencies.harness.refine(
     config.repositoryPath,
     refinementPrompt({ issueNumber: issue.number, issueTitle: issue.title, issueBody: issue.body }),

@@ -31,6 +31,7 @@ const ConfigSchema = z.object({
     "pnpm test",
     "pnpm build"
   ]),
+  workflowDefaults: z.record(z.unknown()).optional(),
   preflight: z.object({
     requiredEnv: z.array(z.string().min(1)).default(["GITHUB_TOKEN"]),
     commands: z.array(z.string().min(1)).default(["git --version", "codex --version"])

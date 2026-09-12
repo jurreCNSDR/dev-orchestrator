@@ -94,6 +94,7 @@ The current prototype supports:
 
 ```bash
 pnpm dev -- status
+pnpm dev -- policy <issue> [--config workflow.yml]
 pnpm dev -- refine <issue> [--config workflow.yml]
 pnpm dev -- run <issue> --watch
 pnpm dev -- run --backlog --watch
@@ -104,6 +105,8 @@ pnpm dev -- resume --watch
 `refine <issue>` inspects the target repository with the read-only Codex harness, displays evidence, material questions and a before/after issue-body preview, and updates only the body after an explicit `y`/`yes` terminal confirmation. Issues needing owner input or a split are informational only. The command never edits repository files, creates issues or changes backlog ordering.
 
 `run <issue>` executes that GitHub issue through the normal workflow, regardless of its position in the configured backlog. Finalization still requires a matching backlog row. Use `run --backlog` to select the first incomplete backlog row; `run` without a target remains a backwards-compatible alias.
+
+`policy <issue>` is read-only and prints the effective workflow requirements, repository validation commands, risk, dependencies and per-field provenance. `run` prints the same compiled policy before planning or creating a worktree.
 
 When an owner decision is required, the current GitHub flow accepts:
 

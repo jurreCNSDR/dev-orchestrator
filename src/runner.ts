@@ -24,7 +24,7 @@ import {
   specialVerificationPrompt
 } from "./prompts.js";
 import { buildPullRequestBody, insertChangelogEntry, markBacklogComplete } from "./finalize.js";
-import { parseIssueExecutionPolicy } from "./workflow-requirements.js";
+import { compileIssueExecutionPolicy, formatEffectivePolicy, mergePolicyFloor, strengthenPolicy } from "./workflow-requirements.js";
 import { resolveModelProfile } from "./model-policy.js";
 import { runPreflight } from "./preflight.js";
 import type {
@@ -69,7 +69,8 @@ export class WorkflowRunner {
   async runIssue(issueNumber: number, options: RunnerOptions = {}): Promise<void> {
     await this.assertNoActiveRun();
     const issue = await this.github.getIssue(issueNumber);
-    const policy = parseIssueExecutionPolicy(issue.body);
+    const policy = compileIssueExecutionPolicy(issue.body, this.config);
+    console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(policy)}`);
     const now = new Date().toISOString();
     let state: RunState = {
       repository: this.config.repository,
@@ -112,7 +113,23 @@ export class WorkflowRunner {
     if (isFinished(state.state)) throw new Error(`Run #${state.issueNumber} is already ${state.state}.`);
 
     const issue = await this.github.getIssue(state.issueNumber);
-    state = { ...state, policy: parseIssueExecutionPolicy(issue.body), updatedAt: new Date().toISOString() };
+    const merged = mergePolicyFloor(state.policy, compileIssueExecutionPolicy(issue.body, this.config));
+    state = {
+      ...state,
+      state: merged.strengthened && state.state === "WAITING_FOR_OWNER" ? "PLANNING" : state.state,
+      policy: merged.policy,
+      ...(merged.strengthened ? {
+        plan: undefined,
+        reviews: [],
+        specialVerifications: [],
+        reviewedSha: undefined,
+        pendingDecision: undefined,
+        pendingRemediationFindings: undefined,
+        pendingRemediationSource: undefined
+      } : {}),
+      updatedAt: new Date().toISOString()
+    };
+    console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(state.policy)}`);
     await this.stateStore.save(state);
 
     if (state.state === "BLOCKED") {
@@ -233,6 +250,11 @@ export class WorkflowRunner {
       state = { ...state, baseSha: await headSha(worktreePath), updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     }
+    const inferredPolicy = strengthenPolicy(state.policy, issue.body, await changedFilesBetween(worktreePath, `origin/${this.config.baseBranch}`, await headSha(worktreePath)));
+    if (JSON.stringify(inferredPolicy.requirements) !== JSON.stringify(state.policy.requirements)) {
+      state = { ...state, policy: inferredPolicy, updatedAt: new Date().toISOString() };
+      await this.stateStore.save(state);
+    }
     return state;
   }
 
@@ -283,7 +305,7 @@ export class WorkflowRunner {
     }
 
     state = await this.stateStore.transition(state, "VERIFYING");
-    let verification = await runVerification(cwd, this.config.validation);
+    let verification = await runVerification(cwd, state.policy.validation ?? this.config.validation);
     state = { ...state, verification, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
 
@@ -353,7 +375,7 @@ export class WorkflowRunner {
     }
 
     state = await this.stateStore.transition(state, "VERIFYING");
-    const verification = await runVerification(cwd, this.config.validation);
+    const verification = await runVerification(cwd, state.policy.validation ?? this.config.validation);
     state = { ...state, verification, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
     if (!verification.passed) {
@@ -545,7 +567,7 @@ export class WorkflowRunner {
   private async finalize(state: RunState, issue: GitHubIssue): Promise<void> {
     const cwd = state.worktreePath!;
     state = await this.stateStore.transition(state, "FINAL_VERIFY");
-    const verification = await runVerification(cwd, this.config.validation);
+    const verification = await runVerification(cwd, state.policy.validation ?? this.config.validation);
     state = { ...state, verification, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
     if (!verification.passed) {

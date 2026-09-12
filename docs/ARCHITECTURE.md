@@ -168,6 +168,12 @@ Rules:
 - missing metadata resolves conservatively;
 - the effective policy should be inspectable before write-capable work.
 
+The effective policy contains the supported `WorkflowRequirements`, configured
+baseline validation commands, risk/dependencies, and per-requirement provenance.
+Provenance distinguishes `repository-default`, `issue-override`, `inferred`, and
+`conservative-default`. Issue metadata and changed-work inference are monotonic:
+they may add gates but cannot weaken repository safety defaults.
+
 ### State store
 
 v0.0.1 uses one atomic local JSON state file under `.dev-orchestrator/`.

@@ -45,7 +45,7 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 
 ## Workflow contract
 
-- [ ] #8 — Define repository-level workflow defaults and effective policy output
+- [x] #8 — Define repository-level workflow defaults and effective policy output
 
 ## Operator workflow
 

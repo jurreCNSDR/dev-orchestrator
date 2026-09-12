@@ -88,6 +88,27 @@ describe("workflow integration", () => {
     expect(harness.calls).toEqual(["plan", "implement", "review"]);
   });
 
+  it("preserves an explicit review requirement when the issue is weakened while paused", async () => {
+    const fixture = await createFixture({
+      issueBody: "## Workflow requirements\n- Fresh independent review: Yes\n",
+      workflowDefaults: { freshIndependentReview: false }
+    });
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness({ planNeedsOwner: true });
+    const github = new FakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    fixture.issue.body = "";
+    github.decision = "Use the documented repository convention.";
+    await runner.resume();
+
+    const state = await stateStore.load();
+    expect(state?.policy.requirements.freshIndependentReview).toBe(true);
+    expect(harness.calls).toEqual(["plan", "implement", "review"]);
+    expect(state?.reviews.some((record) => record.kind === "independent" && record.result.verdict === "PASS")).toBe(true);
+  });
+
   it("blocks a closed issue during preflight without creating a worktree", async () => {
     const fixture = await createFixture({ issueState: "closed" });
     const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
@@ -287,8 +308,10 @@ class RecordingStateStore extends StateStore {
 
 async function createFixture(options: {
   issueState?: string;
+  issueBody?: string;
   backlog?: string;
   issues?: GitHubIssue[];
+  workflowDefaults?: Record<string, unknown>;
 } = {}): Promise<{ root: string; config: OrchestratorConfig; issue: GitHubIssue; issues: GitHubIssue[] }> {
   const root = await mkdtemp(join(tmpdir(), "dev-orchestrator-integration-"));
   temporaryDirectories.push(root);
@@ -316,7 +339,7 @@ async function createFixture(options: {
   const issue: GitHubIssue = {
     number: 42,
     title: "Integration fixture",
-    body: "",
+    body: options.issueBody ?? "",
     state: options.issueState ?? "open"
   };
   const issues = options.issues ?? [issue];
@@ -333,6 +356,7 @@ async function createFixture(options: {
       maxReviewCycles: 2,
       maxVerificationRemediations: 1,
       validation: ["node -e \"process.exit(0)\""],
+      workflowDefaults: options.workflowDefaults,
       preflight: { requiredEnv: [], commands: ["node --version"] },
       modelPolicy: {}
     }

@@ -7,6 +7,7 @@ import { parseRefineArguments } from "./cli-args.js";
 import { GitHubClient } from "./github.js";
 import { CodexCliHarness } from "./harness.js";
 import { refineIssue } from "./refinement.js";
+import { compileIssueExecutionPolicy, formatEffectivePolicy } from "./workflow-requirements.js";
 
 async function main(): Promise<void> {
   const [command = "help", ...args] = process.argv.slice(2);
@@ -26,6 +27,16 @@ async function main(): Promise<void> {
       github: new GitHubClient(config.repository),
       harness: new CodexCliHarness()
     });
+    return;
+  }
+
+  if (command === "policy") {
+    const issueNumber = parseRunArguments(args);
+    if (issueNumber === undefined) throw new Error("policy requires exactly one issue number.");
+    const config = await loadConfig(configPath);
+    const issue = await new GitHubClient(config.repository).getIssue(issueNumber);
+    const policy = compileIssueExecutionPolicy(issue.body, config);
+    console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(policy)}`);
     return;
   }
 
@@ -55,6 +66,7 @@ Commands:
   pnpm dev -- run [--watch] [--config workflow.yml]  (backwards-compatible backlog alias)
   pnpm dev -- resume [--watch] [--config workflow.yml]
   pnpm dev -- status
+  pnpm dev -- policy <issue> [--config workflow.yml]
 
 Phone workflow:
   Start with --watch on a machine that can run Codex. When owner input is required,

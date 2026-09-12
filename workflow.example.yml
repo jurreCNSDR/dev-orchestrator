@@ -17,6 +17,20 @@ validation:
   - pnpm test
   - pnpm build
 
+# Optional repository-level workflow defaults. Issue metadata may strengthen
+# these gates, but cannot weaken safety requirements. Omitted or invalid values
+# use conservative defaults.
+workflowDefaults:
+  normalImplementationFlow: true
+  ownerDecisionFirst: false
+  freshIndependentReview: true
+  adversarialSecurityReview: false
+  browserVerification: no
+  migrationVerification: no
+  externalServiceVerification: no
+  productionCredentialsRequired: false
+  ownerMergeRequired: true
+
 preflight:
   requiredEnv:
     - GITHUB_TOKEN

@@ -59,10 +59,15 @@ export interface WorkflowRequirements {
   ownerMergeRequired: boolean;
 }
 
+export type PolicyProvenance = "repository-default" | "issue-override" | "inferred" | "conservative-default";
+export type WorkflowRequirementKey = keyof WorkflowRequirements;
+
 export type IssueRisk = "low" | "normal" | "high";
 
 export interface IssueExecutionPolicy {
   requirements: WorkflowRequirements;
+  provenance?: Record<WorkflowRequirementKey, PolicyProvenance>;
+  validation?: string[];
   risk: IssueRisk;
   dependencies: number[];
 }
