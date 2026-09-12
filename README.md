@@ -111,6 +111,13 @@ pnpm dev -- resume --watch
 
 `status` prints a concise operator summary with the current state, durable checkpoint, worktree, SHAs, validation/review evidence, owner decision or blocker, retry counts, PR and recommended next action. Use `status --json` for the complete persisted state in scripts or debugging. `resume` prints this recovered status and safe next action before continuing. Interrupted write-capable work with ambiguous dirty changes remains blocked until the owner inspects and resolves it; it is never reported as completed.
 
+Only one workflow process may run for a configured state file. If a lock is
+reported, inspect its PID/start time and use `recover-lock --confirm` only
+after confirming the owner process has exited; stale locks are never reclaimed
+automatically. Preflight and verification commands are bounded to 120 seconds
+and 256 KiB output by default. String commands are trusted shell configuration;
+argv arrays avoid shell parsing.
+
 When an owner decision is required, the current GitHub flow accepts:
 
 ```text

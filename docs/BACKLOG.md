@@ -29,6 +29,7 @@ Start with:
 
 1. #1 — Establish the deterministic v0.0.1 repository baseline
 2. #2 — Add an end-to-end workflow test harness
+3. Complete the security/performance hardening issues below before ROI Calculator dogfooding.
 
 The existing prototype code is useful starting implementation, but v0.0.1 is not considered proven until the issue-backed backlog and release-validation gate are complete.
 
@@ -57,9 +58,19 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 - [x] #5 — Make run status and recovery operator-friendly
 - [x] #6 — Harden crash-safe finalization and resume behavior
 
+## Security and performance hardening before dogfooding
+
+- [ ] #9 — Prevent concurrent workflow runs with an active-run lock
+- [ ] #10 — Bound preflight and verification command execution
+- [ ] #11 — Validate and bound persisted workflow state
+- [ ] #12 — Enforce repository and record path boundaries
+- [ ] #13 — Reduce GitHub API pagination and polling overhead
+- [ ] #14 — Bound prompt, diff, and workflow evidence payloads
+- [ ] #15 — Establish repeatable dependency advisory validation
+
 ## Release validation
 
-- [ ] #7 — Dogfood the complete v0.0.1 workflow against ROI Calculator
+- [ ] #7 — Dogfood the complete v0.0.1 workflow against ROI Calculator (after #9–#15 are resolved or explicitly owner-accepted)
 
 ## v0.0.1 release boundary
 

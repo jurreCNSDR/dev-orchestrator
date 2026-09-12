@@ -178,6 +178,22 @@ they may add gates but cannot weaken repository safety defaults.
 
 v0.0.1 uses one atomic local JSON state file under `.dev-orchestrator/`.
 
+The configured state file has a sibling OS lock (`run.json.lock`). `run`,
+`run --backlog`, and `resume` acquire it before issue/backlog reads that can
+lead to mutations and hold it for the process-owned workflow. The lock is
+created exclusively and contains PID, start time and hostname. It is never
+reclaimed automatically: inspect the metadata and remove it only through the
+explicit `recover-lock --confirm` owner action after confirming that process is
+gone. A contender performs no GitHub, harness, worktree or state mutation.
+
+New state records use local schema version 1. Loads reject malformed,
+unversioned, incompatible, structurally invalid, or oversized records; such a
+run is an actionable recovery/blocker condition and is never treated as
+completed. Saves use uniquely-created `0600` temporary files, sync contents,
+and atomically replace the target. Evidence and collection limits prevent a
+single record from becoming an unbounded log; safe evidence fields are marked
+when truncated.
+
 Persist meaningful execution facts such as:
 
 - repository/issue;
@@ -369,6 +385,12 @@ lint
 ```
 
 The exact commands are repository configuration.
+
+Preflight and deterministic verification share conservative per-command limits
+(120 seconds and 256 KiB captured output by default). Timeout, non-zero exit,
+and output-limit termination are failures; captured output includes a stable
+truncation marker. Commands may be strings (trusted owner-controlled shell
+configuration for compatibility) or argv arrays (no shell parsing).
 
 ### Special verification
 

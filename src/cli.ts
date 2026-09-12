@@ -9,6 +9,7 @@ import { CodexCliHarness } from "./harness.js";
 import { refineIssue } from "./refinement.js";
 import { compileIssueExecutionPolicy, formatEffectivePolicy } from "./workflow-requirements.js";
 import { formatRunStatus } from "./status.js";
+import { recoverLock, inspectLock } from "./lock.js";
 
 async function main(): Promise<void> {
   const [command = "help", ...args] = process.argv.slice(2);
@@ -16,8 +17,19 @@ async function main(): Promise<void> {
   const refineTarget = command === "refine" ? parseRefineArguments(args) : undefined;
   const configPath = valueAfter(args, "--config") ?? "workflow.yml";
 
+  if (command === "recover-lock") {
+    const config = await loadConfig(configPath);
+    const store = new StateStore(config.statePath);
+    const lock = await inspectLock(store.lockPath);
+    if (!lock) { console.log("No active workflow lock exists."); return; }
+    if (!args.includes("--confirm")) throw new Error(`Lock exists (${JSON.stringify(lock)}). Inspect the owner and repeat with --confirm only after confirming it is no longer running.`);
+    await recoverLock(store.lockPath);
+    console.log(`Removed stale workflow lock ${store.lockPath}.`);
+    return;
+  }
+
   if (command === "status") {
-    const state = await new StateStore().load();
+    const state = await new StateStore((await loadConfig(configPath)).statePath).load();
     if (!state) {
       console.log("No saved workflow run.");
       return;
@@ -71,6 +83,7 @@ Commands:
   pnpm dev -- run [--watch] [--config workflow.yml]  (backwards-compatible backlog alias)
   pnpm dev -- resume [--watch] [--config workflow.yml]
   pnpm dev -- status [--json]
+  pnpm dev -- recover-lock --confirm [--config workflow.yml]  (explicit stale-lock recovery)
   pnpm dev -- policy <issue> [--config workflow.yml]
 
 Phone workflow:

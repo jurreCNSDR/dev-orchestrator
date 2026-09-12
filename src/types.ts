@@ -67,7 +67,7 @@ export type IssueRisk = "low" | "normal" | "high";
 export interface IssueExecutionPolicy {
   requirements: WorkflowRequirements;
   provenance?: Record<WorkflowRequirementKey, PolicyProvenance>;
-  validation?: string[];
+  validation?: Array<string | string[]>;
   risk: IssueRisk;
   dependencies: number[];
 }
@@ -186,6 +186,8 @@ export interface RefinementResult {
 }
 
 export interface RunState {
+  /** Local persistence schema version. Older unversioned records are invalid. */
+  schemaVersion?: 1;
   repository: string;
   repositoryPath: string;
   issueNumber: number;

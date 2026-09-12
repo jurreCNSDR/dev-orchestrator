@@ -1,5 +1,6 @@
 repository: jurreCNSDR/roi-calculator
 repositoryPath: /absolute/path/to/roi-calculator
+statePath: .dev-orchestrator/run.json
 backlogPath: docs/BACKLOG.md
 changelogPath: docs/CHANGELOG.md
 baseBranch: main
@@ -37,6 +38,13 @@ preflight:
   commands:
     - git --version
     - codex --version
+
+# Applied identically to preflight and deterministic verification. String
+# commands are trusted owner-controlled shell configuration; argv arrays avoid
+# shell parsing when a command can be represented structurally.
+commandLimits:
+  timeoutMs: 120000
+  maxOutputBytes: 262144
 
 # Workflow code routes to budget classes, not providers. These are conservative
 # current Codex bindings: GPT-5.3-Codex varies reasoning spend for economy through

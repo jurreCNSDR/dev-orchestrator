@@ -25,6 +25,7 @@ import { compileIssueExecutionPolicy, formatEffectivePolicy, mergePolicyFloor, s
 import { resolveModelProfile } from "./model-policy.js";
 import { runPreflight } from "./preflight.js";
 import { formatRunStatus } from "./status.js";
+import { ActiveRunLock } from "./lock.js";
 import type {
   ModelRole,
   OwnerDecisionRequest,
@@ -55,31 +56,38 @@ export class WorkflowRunner {
       harness?: CodingHarness;
       stateStore?: StateStore;
       git?: Partial<GitOperations>;
-      verify?: typeof runVerification;
+      verify?: (cwd: string, commands: string[], limits?: { timeoutMs: number; maxOutputBytes: number }) => ReturnType<typeof runVerification>;
       applyRecords?: typeof applyFinalizationRecords;
     }
   ) {
     this.github = dependencies?.github ?? new GitHubClient(config.repository);
     this.harness = dependencies?.harness ?? new CodexCliHarness();
-    this.stateStore = dependencies?.stateStore ?? new StateStore();
+    this.stateStore = dependencies?.stateStore ?? new StateStore(config.statePath);
     this.git = { ...productionGitOperations, ...dependencies?.git };
-    this.verify = dependencies?.verify ?? runVerification;
+    this.verify = dependencies?.verify ? dependencies.verify as typeof runVerification : runVerification;
     this.applyRecords = dependencies?.applyRecords ?? applyFinalizationRecords;
   }
 
   async runNext(options: RunnerOptions = {}): Promise<void> {
-    await this.assertNoActiveRun();
-    const item = await getNextBacklogItem(this.config.repositoryPath, this.config.backlogPath);
-    await this.runIssue(item.issueNumber, options);
+    return this.withLock(async () => {
+      await this.assertNoActiveRun();
+      const item = await getNextBacklogItem(this.config.repositoryPath, this.config.backlogPath);
+      await this.runIssueLocked(item.issueNumber, options);
+    });
   }
 
   async runIssue(issueNumber: number, options: RunnerOptions = {}): Promise<void> {
+    return this.withLock(() => this.runIssueLocked(issueNumber, options));
+  }
+
+  private async runIssueLocked(issueNumber: number, options: RunnerOptions = {}): Promise<void> {
     await this.assertNoActiveRun();
     const issue = await this.github.getIssue(issueNumber);
     const policy = compileIssueExecutionPolicy(issue.body, this.config);
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(policy)}`);
     const now = new Date().toISOString();
     let state: RunState = {
+      schemaVersion: 1,
       repository: this.config.repository,
       repositoryPath: this.config.repositoryPath,
       issueNumber: issue.number,
@@ -115,6 +123,10 @@ export class WorkflowRunner {
   }
 
   async resume(options: RunnerOptions = {}): Promise<void> {
+    return this.withLock(() => this.resumeLocked(options));
+  }
+
+  private async resumeLocked(options: RunnerOptions = {}): Promise<void> {
     let state = await this.stateStore.load();
     if (!state) throw new Error("No saved workflow run exists.");
     if (isFinished(state.state)) throw new Error(`Run #${state.issueNumber} is already ${state.state}.`);
@@ -327,7 +339,7 @@ export class WorkflowRunner {
     }
 
     state = await this.stateStore.transition(state, "VERIFYING");
-    let verification = await this.verify(cwd, state.policy.validation ?? this.config.validation);
+    let verification = await this.verify(cwd, state.policy.validation ?? this.config.validation, this.config.commandLimits ?? defaultCommandLimits);
     state = { ...state, verification, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
 
@@ -397,7 +409,7 @@ export class WorkflowRunner {
     }
 
     state = await this.stateStore.transition(state, "VERIFYING");
-    const verification = await this.verify(cwd, state.policy.validation ?? this.config.validation);
+    const verification = await this.verify(cwd, state.policy.validation ?? this.config.validation, this.config.commandLimits ?? defaultCommandLimits);
     state = { ...state, verification, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
     if (!verification.passed) {
@@ -591,7 +603,7 @@ export class WorkflowRunner {
     let verification = state.verification;
     if (!state.finalSha) {
       state = await this.stateStore.transition(state, "FINAL_VERIFY");
-      verification = await this.verify(cwd, state.policy.validation ?? this.config.validation);
+      verification = await this.verify(cwd, state.policy.validation ?? this.config.validation, this.config.commandLimits ?? defaultCommandLimits);
       state = { ...state, verification, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
       if (!verification.passed) {
@@ -768,7 +780,22 @@ export class WorkflowRunner {
   private profile(role: ModelRole, state: RunState) {
     return resolveModelProfile(role, state.policy, this.config.modelPolicy);
   }
+
+  private async withLock<T>(work: () => Promise<T>): Promise<T> {
+    const lock = new ActiveRunLock(this.stateStore.lockPath);
+    await lock.acquire();
+    const releaseOnSignal = async () => { await lock.release(); process.exit(130); };
+    process.once("SIGINT", releaseOnSignal);
+    process.once("SIGTERM", releaseOnSignal);
+    try { return await work(); } finally {
+      process.removeListener("SIGINT", releaseOnSignal);
+      process.removeListener("SIGTERM", releaseOnSignal);
+      await lock.release();
+    }
+  }
 }
+
+const defaultCommandLimits = { timeoutMs: 120_000, maxOutputBytes: 256 * 1024 };
 
 function branchName(issueNumber: number, title: string): string {
   const slug = title

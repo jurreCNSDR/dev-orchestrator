@@ -17,15 +17,18 @@ const ModelRole = z.enum([
   "refine"
 ]);
 
+const CommandSpec = z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]);
+
 const ConfigSchema = z.object({
   repository: z.string().min(3),
   repositoryPath: z.string().min(1),
+  statePath: z.string().min(1).default(".dev-orchestrator/run.json"),
   backlogPath: z.string().default("docs/BACKLOG.md"),
   changelogPath: z.string().default("docs/CHANGELOG.md"),
   baseBranch: z.string().default("main"),
   maxReviewCycles: z.number().int().min(0).max(5).default(2),
   maxVerificationRemediations: z.number().int().min(0).max(3).default(1),
-  validation: z.array(z.string().min(1)).default([
+  validation: z.array(CommandSpec).default([
     "pnpm lint",
     "pnpm typecheck",
     "pnpm test",
@@ -34,8 +37,12 @@ const ConfigSchema = z.object({
   workflowDefaults: z.record(z.unknown()).optional(),
   preflight: z.object({
     requiredEnv: z.array(z.string().min(1)).default(["GITHUB_TOKEN"]),
-    commands: z.array(z.string().min(1)).default(["git --version", "codex --version"])
+    commands: z.array(CommandSpec).default(["git --version", "codex --version"])
   }).default({ requiredEnv: ["GITHUB_TOKEN"], commands: ["git --version", "codex --version"] }),
+  commandLimits: z.object({
+    timeoutMs: z.number().int().positive().max(600_000).default(120_000),
+    maxOutputBytes: z.number().int().positive().max(10 * 1024 * 1024).default(256 * 1024)
+  }).default({ timeoutMs: 120_000, maxOutputBytes: 256 * 1024 }),
   modelPolicy: z.object({
     roleBudgets: z.record(ModelRole, BudgetClass).optional(),
     budgets: z.record(
@@ -48,7 +55,10 @@ const ConfigSchema = z.object({
   }).default({})
 });
 
-export type OrchestratorConfig = z.infer<typeof ConfigSchema>;
+export type OrchestratorConfig = Omit<z.infer<typeof ConfigSchema>, "statePath" | "commandLimits"> & {
+  statePath?: string;
+  commandLimits?: { timeoutMs: number; maxOutputBytes: number };
+};
 
 export async function loadConfig(path = "workflow.yml"): Promise<OrchestratorConfig> {
   const raw = await readFile(resolve(path), "utf8");

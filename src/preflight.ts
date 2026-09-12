@@ -1,4 +1,4 @@
-import { execaCommand } from "execa";
+import { runBoundedCommand } from "./command-runner.js";
 import type { OrchestratorConfig } from "./config.js";
 import type { GitHubIssue, GitHubPort } from "./github.js";
 import { isRepositoryClean } from "./git.js";
@@ -45,13 +45,10 @@ export async function runPreflight(input: {
   }
 
   for (const command of input.config.preflight.commands) {
-    try {
-      const result = await execaCommand(command, { cwd: input.config.repositoryPath, all: true });
-      evidence.push(`${command}: ${(result.all ?? "passed").trim().split(/\r?\n/)[0]}`);
-    } catch (error) {
-      const failed = error as { all?: string; shortMessage?: string };
-      blockers.push(`${command}: ${failed.all ?? failed.shortMessage ?? String(error)}`);
-    }
+    const result = await runBoundedCommand(command, input.config.repositoryPath, input.config.commandLimits ?? { timeoutMs: 120_000, maxOutputBytes: 256 * 1024 });
+    const label = Array.isArray(command) ? command.join(" ") : command;
+    if (result.passed) evidence.push(`${label}: ${(result.output || "passed").trim().split(/\r?\n/)[0]}`);
+    else blockers.push(`${label}: ${result.timedOut ? "timed out" : "failed"}${result.truncated ? " (output truncated)" : ""}: ${result.output}`);
   }
 
   if (input.policy.requirements.productionCredentialsRequired) {
