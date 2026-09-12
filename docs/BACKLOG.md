@@ -54,7 +54,7 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 
 ## Reliability
 
-- [ ] #5 — Make run status and recovery operator-friendly
+- [x] #5 — Make run status and recovery operator-friendly
 - [ ] #6 — Harden crash-safe finalization and resume behavior
 
 ## Release validation

@@ -185,6 +185,29 @@ describe("workflow integration", () => {
     expect((await stateStore.load())?.blockedReason).toContain("Dependency #41 is still open");
     expect(harness.calls).toEqual([]);
   });
+
+  it("blocks ambiguous partial implementation writes on resume", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness({ implementationCrash: true });
+    const github = new FakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await expect(runner.runNext()).rejects.toThrow("implementation process interrupted");
+    expect((await stateStore.load())?.state).toBe("IMPLEMENTING");
+    await runner.resume();
+
+    const state = await stateStore.load();
+    expect(state?.state).toBe("BLOCKED");
+    expect(state?.blockedReason).toContain("uncommitted changes");
+    expect(harness.calls).toEqual(["plan", "implement"]);
+    expect(github.createdPullRequests).toHaveLength(0);
+
+    await runner.resume();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect((await stateStore.load())?.blockedReason).toContain("still dirty");
+    expect(harness.calls).toEqual(["plan", "implement"]);
+  });
 });
 
 class FakeGitHub implements GitHubPort {
@@ -230,7 +253,7 @@ class FakeHarness {
   readonly calls: string[] = [];
   private reviewCalls = 0;
 
-  constructor(private readonly options: { reviewDefectFirst?: boolean; planNeedsOwner?: boolean } = {}) {}
+  constructor(private readonly options: { reviewDefectFirst?: boolean; planNeedsOwner?: boolean; implementationCrash?: boolean } = {}) {}
 
   async refine(): Promise<RefinementResult> {
     throw new Error("refinement is not used by workflow tests");
@@ -265,6 +288,7 @@ class FakeHarness {
   async implement(cwd: string): Promise<ExecutionResult> {
     this.calls.push("implement");
     await writeFile(join(cwd, "implementation.txt"), "implemented\n", "utf8");
+    if (this.options.implementationCrash) throw new Error("implementation process interrupted");
     return { status: "COMPLETED", summary: "Implemented the fixture change.", validation: [], risks: [] };
   }
 

@@ -94,6 +94,7 @@ The current prototype supports:
 
 ```bash
 pnpm dev -- status
+pnpm dev -- status --json
 pnpm dev -- policy <issue> [--config workflow.yml]
 pnpm dev -- refine <issue> [--config workflow.yml]
 pnpm dev -- run <issue> --watch
@@ -107,6 +108,8 @@ pnpm dev -- resume --watch
 `run <issue>` executes that GitHub issue through the normal workflow, regardless of its position in the configured backlog. Finalization still requires a matching backlog row. Use `run --backlog` to select the first incomplete backlog row; `run` without a target remains a backwards-compatible alias.
 
 `policy <issue>` is read-only and prints the effective workflow requirements, repository validation commands, risk, dependencies and per-field provenance. `run` prints the same compiled policy before planning or creating a worktree.
+
+`status` prints a concise operator summary with the current state, durable checkpoint, worktree, SHAs, validation/review evidence, owner decision or blocker, retry counts, PR and recommended next action. Use `status --json` for the complete persisted state in scripts or debugging. `resume` prints this recovered status and safe next action before continuing. Interrupted write-capable work with ambiguous dirty changes remains blocked until the owner inspects and resolves it; it is never reported as completed.
 
 When an owner decision is required, the current GitHub flow accepts:
 

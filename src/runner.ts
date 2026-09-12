@@ -27,6 +27,7 @@ import { buildPullRequestBody, insertChangelogEntry, markBacklogComplete } from 
 import { compileIssueExecutionPolicy, formatEffectivePolicy, mergePolicyFloor, strengthenPolicy } from "./workflow-requirements.js";
 import { resolveModelProfile } from "./model-policy.js";
 import { runPreflight } from "./preflight.js";
+import { formatRunStatus } from "./status.js";
 import type {
   ModelRole,
   OwnerDecisionRequest,
@@ -131,8 +132,19 @@ export class WorkflowRunner {
     };
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(state.policy)}`);
     await this.stateStore.save(state);
+    console.log(`Recovered workflow status:\n${formatRunStatus(state)}`);
 
     if (state.state === "BLOCKED") {
+      if (isAmbiguousWriteBlocker(state)) {
+        if (!state.worktreePath || !(await pathExists(state.worktreePath))) {
+          await this.block(state, issue, `${state.blockedReason}\nThe ambiguous implementation worktree is unavailable; owner inspection or cleanup is required before retrying.`);
+          return;
+        }
+        if (!(await isRepositoryClean(state.worktreePath))) {
+          await this.block(state, issue, `${state.blockedReason}\nThe implementation worktree is still dirty. Clean it or explicitly resolve the partial changes before retrying.`);
+          return;
+        }
+      }
       const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy: state.policy });
       if (!preflight.passed) {
         await this.block(state, issue, `Pre-flight still fails:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
@@ -777,6 +789,10 @@ async function pathExists(path: string): Promise<boolean> {
 
 function isFinished(state: RunState["state"]): boolean {
   return ["READY_TO_MERGE", "COMPLETED", "FAILED", "CANCELLED"].includes(state);
+}
+
+function isAmbiguousWriteBlocker(state: RunState): boolean {
+  return /uncommitted changes|partial write|ambiguous/i.test(state.blockedReason ?? "");
 }
 
 function errorMessage(error: unknown): string {

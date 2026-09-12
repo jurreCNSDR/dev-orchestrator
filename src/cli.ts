@@ -8,6 +8,7 @@ import { GitHubClient } from "./github.js";
 import { CodexCliHarness } from "./harness.js";
 import { refineIssue } from "./refinement.js";
 import { compileIssueExecutionPolicy, formatEffectivePolicy } from "./workflow-requirements.js";
+import { formatRunStatus } from "./status.js";
 
 async function main(): Promise<void> {
   const [command = "help", ...args] = process.argv.slice(2);
@@ -17,7 +18,11 @@ async function main(): Promise<void> {
 
   if (command === "status") {
     const state = await new StateStore().load();
-    console.log(state ? JSON.stringify(state, null, 2) : "No saved workflow run.");
+    if (!state) {
+      console.log("No saved workflow run.");
+      return;
+    }
+    console.log(args.includes("--json") ? JSON.stringify(state, null, 2) : formatRunStatus(state));
     return;
   }
 
@@ -65,7 +70,7 @@ Commands:
   pnpm dev -- run --backlog [--watch] [--config workflow.yml]
   pnpm dev -- run [--watch] [--config workflow.yml]  (backwards-compatible backlog alias)
   pnpm dev -- resume [--watch] [--config workflow.yml]
-  pnpm dev -- status
+  pnpm dev -- status [--json]
   pnpm dev -- policy <issue> [--config workflow.yml]
 
 Phone workflow:
