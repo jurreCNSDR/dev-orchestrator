@@ -141,9 +141,40 @@ The project describes the **kind of worker** a role needs and the safe routes it
 
 **Outcome:** the model-agnostic architecture becomes real rather than theoretical. A single workflow may use different approved coding harnesses/providers without changing workflow semantics.
 
-## Planned tickets — not GitHub issues yet
+## OpenCode feasibility conclusion
 
-- [ ] Add an OpenCode harness adapter behind the existing `CodingHarness` contract.
+The current repository is **not deeply coupled to Codex**. `WorkflowRunner` already depends on the semantic `CodingHarness` contract, integration tests already replace the real harness with a fake, and workflow state/Git/verification/publication remain orchestrator-owned. Codex-specific coupling is concentrated in harness construction, CLI invocation, preflight defaults and concrete model bindings.
+
+The recommended direction is therefore **add OpenCode alongside Codex**, not replace Codex and not build a second workflow engine. Keep `CodingHarness` as the durable orchestration boundary and let OpenCode own provider/model execution underneath its adapter.
+
+The main migration risk is isolation rather than coding capability. OpenCode permissions can restrict tools/commands, but they must not automatically be treated as equivalent to Codex's `read-only` / `workspace-write` sandbox modes. Before OpenCode is trusted for unattended write-capable execution, validate that the permission boundary is sufficient or add an external sandbox/container/process boundary where required.
+
+Rough effort from the current codebase:
+
+- proof of concept: approximately 0.5–1 focused day;
+- functional OpenCode adapter: approximately 2–3 focused days;
+- production-quality support alongside Codex: approximately 3–6 focused engineering days;
+- isolation hardening plus representative dogfooding: approximately 1–2 weeks.
+
+## Planned OpenCode migration slice — GitHub issues still need to be created
+
+> **Issue status:** none of the OpenCode migration tickets below have been created as GitHub issues yet. They remain planned backlog work. Refine them against the then-current repository and create bounded GitHub issues before implementation begins.
+
+- [ ] Introduce explicit harness selection and a small harness factory so `runner.ts` and `cli.ts` no longer instantiate `CodexCliHarness` directly; preserve Codex behavior as the initial default.
+- [ ] Add shared `CodingHarness` conformance/contract tests covering structured results, read-only stages, write-capable stages, malformed output, cancellation and ambiguous partial-write recovery.
+- [ ] Add an OpenCode adapter behind the existing `CodingHarness` contract using the stable OpenCode SDK/API rather than creating OpenCode-specific workflow logic.
+- [ ] Keep OpenCode sessions stage-scoped initially: fresh sessions for planning, implementation, remediation, independent/security review and special verification so hidden session state does not become workflow state or weaken review independence.
+- [ ] Map the existing Zod stage schemas into OpenCode structured JSON-schema output while keeping Zod as the final authoritative runtime validator.
+- [ ] Define stage-specific OpenCode permission profiles for read-only planning/review, worktree-write implementation/remediation and special verification; deny publication authority such as `git commit`/`git push` where the orchestrator owns those actions.
+- [ ] Investigate and document the OpenCode isolation boundary versus Codex sandbox modes; add an external sandbox/container/process boundary if OpenCode permissions alone cannot satisfy the orchestrator's unattended-execution safety contract.
+- [ ] Generalize final model binding so durable role/budget classes remain provider-independent while OpenCode can bind them to `provider/model` identifiers and provider-specific reasoning variants without leaking those concepts into workflow semantics.
+- [ ] Wire OpenCode abort/session shutdown into `ExecutionScope` cancellation and prove that SIGINT/SIGTERM cannot release the workflow lock while OpenCode or its descendants may still be mutating the worktree.
+- [ ] Normalize OpenCode lifecycle/error telemetry such as provider/model, permission denial, structured-output failure, provider failure and cancellation without persisting giant/raw agent transcripts into `RunState`.
+- [ ] Update preflight/configuration so the selected harness determines required executable/SDK/authentication checks instead of hard-coding `codex --version`.
+- [ ] Dogfood Codex and OpenCode on comparable real ROI Calculator issues, including at least one alternate OpenCode provider/model, and compare scope compliance, structured-output reliability, verification/review quality, interruption recovery, runtime and cost before changing the default harness.
+
+## Additional multi-harness/provider tickets — not GitHub issues yet
+
 - [ ] Support OpenRouter-backed models through an approved harness/provider boundary without moving workflow authority into OpenCode/OpenRouter.
 - [ ] Add a Claude Code harness adapter behind the same semantic contract.
 - [ ] Define harness capability/health discovery so routing knows whether a worker supports required permissions, structured output, context capacity and tools.
