@@ -53,7 +53,7 @@ export function mergePolicyFloor(floor: IssueExecutionPolicy, candidate: IssueEx
       provenance[key] = candidate.provenance?.[key] ?? provenance[key]!;
     }
   }
-  const validation = [...new Set([...(floor.validation ?? []), ...(candidate.validation ?? [])])];
+  const validation = [...new Map([...(floor.validation ?? []), ...(candidate.validation ?? [])].map((command) => [JSON.stringify(command), command])).values()];
   const dependencies = [...new Set([...floor.dependencies, ...candidate.dependencies])];
   const risk = riskStrength(candidate.risk) >= riskStrength(floor.risk) ? candidate.risk : floor.risk;
   if (risk !== floor.risk || dependencies.length !== floor.dependencies.length || validation.length !== (floor.validation ?? []).length) strengthened = true;

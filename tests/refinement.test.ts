@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFile, writeFile } from "node:fs/promises";
 
-vi.mock("execa", () => ({
-  execa: vi.fn(async (_command: string, args: string[]) => {
+vi.mock("../src/process.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/process.js")>(),
+  runProcess: vi.fn(async (_command: string, args: string[]) => {
     const outputPath = args[args.indexOf("--output-last-message") + 1]!;
     await writeFile(outputPath, JSON.stringify({
       status: "READY",
@@ -221,7 +222,7 @@ describe("issue refinement", () => {
       reasoningEffort: "medium"
     });
 
-    const { execa } = await import("execa");
+    const { runProcess: execa } = await import("../src/process.js");
     expect(execa).toHaveBeenCalledWith(
       "codex",
       expect.arrayContaining(["exec", "--sandbox", "read-only"]),

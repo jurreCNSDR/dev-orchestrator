@@ -1,3 +1,6 @@
+import type { CommandSpec } from "./command-runner.js";
+import type { CommandFailure } from "./process.js";
+
 export type WorkflowState =
   | "IDLE"
   | "SELECTING"
@@ -67,7 +70,7 @@ export type IssueRisk = "low" | "normal" | "high";
 export interface IssueExecutionPolicy {
   requirements: WorkflowRequirements;
   provenance?: Record<WorkflowRequirementKey, PolicyProvenance>;
-  validation?: Array<string | string[]>;
+  validation?: CommandSpec[];
   risk: IssueRisk;
   dependencies: number[];
 }
@@ -126,6 +129,9 @@ export interface CommandCheck {
   command: string;
   passed: boolean;
   output: string;
+  failure?: CommandFailure;
+  exitCode?: number;
+  truncated?: boolean;
 }
 
 export interface VerificationResult {
@@ -187,7 +193,7 @@ export interface RefinementResult {
 
 export interface RunState {
   /** Local persistence schema version. Older unversioned records are invalid. */
-  schemaVersion?: 1;
+  schemaVersion: 1;
   repository: string;
   repositoryPath: string;
   issueNumber: number;
@@ -208,6 +214,7 @@ export interface RunState {
   verification?: VerificationResult;
   reviews: ReviewRecord[];
   specialVerifications: SpecialVerificationRecord[];
+  requiredSpecialVerifications?: SpecialVerificationKind[];
   ownerDecisions: OwnerDecisionRecord[];
   pendingDecision?: OwnerDecisionRequest;
   pendingRemediationFindings?: ReviewFinding[];

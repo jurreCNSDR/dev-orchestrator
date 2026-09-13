@@ -111,12 +111,40 @@ pnpm dev -- resume --watch
 
 `status` prints a concise operator summary with the current state, durable checkpoint, worktree, SHAs, validation/review evidence, owner decision or blocker, retry counts, PR and recommended next action. Use `status --json` for the complete persisted state in scripts or debugging. `resume` prints this recovered status and safe next action before continuing. Interrupted write-capable work with ambiguous dirty changes remains blocked until the owner inspects and resolves it; it is never reported as completed.
 
-Only one workflow process may run for a configured state file. If a lock is
-reported, inspect its PID/start time and use `recover-lock --confirm` only
-after confirming the owner process has exited; stale locks are never reclaimed
-automatically. Preflight and verification commands are bounded to 120 seconds
-and 256 KiB output by default. String commands are trusted shell configuration;
-argv arrays avoid shell parsing.
+Only one workflow process may run for a configured state file. Execution supports
+macOS and Linux; other platforms are refused. On interruption the runner stops
+scheduling work and terminates supervised command, Git and harness process groups
+before releasing its lock. Unknown shutdown leaves the lock in place.
+
+If a lock is reported, inspect its PID/start time and descendants and use
+`pnpm dev -- recover-lock --confirm --config workflow.yml` only after confirming
+they have exited. Live local owners are refused; empty or corrupt locks require
+the same explicit recovery. Locks are never reclaimed automatically. `status`
+reports lock blockers on stderr, including when state is missing or invalid;
+`status --json` keeps stdout reserved for valid state JSON.
+
+Admission, release and recovery use a short-lived sibling `.lock.guard` to
+serialize file operations. A crashed guard also blocks automatically. Stop all
+workflow and recovery processes, inspect the guard metadata, then manually remove
+only that stale guard before using `recover-lock`. Do not delete locks while any
+owner or descendant may still be running.
+
+Preflight and verification commands default to 120 seconds and 256 KiB combined
+stdout/stderr. Overflow is a failure, even with exit code zero. Termination allows
+one second after SIGTERM and one further second after SIGKILL. Output includes a
+truncation marker within its byte cap; the minimum configured cap is 46 bytes.
+Commands are trusted owner configuration. Strings use the existing argument
+parser, not an implicit shell; prefer argv arrays, and invoke `sh -c` explicitly
+when shell syntax is necessary. Process groups are lifecycle control, not a sandbox
+against deliberately escaping scripts.
+
+State schema version 1 is validated on both save and load. Limits are 1 MiB total,
+16,000 UTF-8 bytes per ordinary string, 256 KiB per command output, 100 entries per
+general collection/argv array, and 20 decision options/record destinations.
+Diagnostic evidence can be truncated with a marker; decisions, policy, commands
+and paths are rejected if oversized. Invalid state is never migrated, discarded,
+or considered completed automatically. Inspect and preserve it for recovery;
+moving it aside admits a new run, so first resolve any existing worktree or PR.
 
 When an owner decision is required, the current GitHub flow accepts:
 

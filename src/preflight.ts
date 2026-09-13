@@ -48,7 +48,7 @@ export async function runPreflight(input: {
     const result = await runBoundedCommand(command, input.config.repositoryPath, input.config.commandLimits ?? { timeoutMs: 120_000, maxOutputBytes: 256 * 1024 });
     const label = Array.isArray(command) ? command.join(" ") : command;
     if (result.passed) evidence.push(`${label}: ${(result.output || "passed").trim().split(/\r?\n/)[0]}`);
-    else blockers.push(`${label}: ${result.timedOut ? "timed out" : "failed"}${result.truncated ? " (output truncated)" : ""}: ${result.output}`);
+    else blockers.push(`${label}: ${result.failure ?? "failed"}${result.truncated ? " (output truncated)" : ""}: ${result.output}`);
   }
 
   if (input.policy.requirements.productionCredentialsRequired) {

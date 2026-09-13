@@ -1,6 +1,6 @@
 import { access } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { ExecutionScope, assertRunning, assertSupportedPlatform, guardOperations, interruptibleSleep as sleep, withinExecution, RunCancelledError } from "./execution-scope.js";
 import type { OrchestratorConfig } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
 import { GitHubClient, type GitHubIssue, type GitHubPort } from "./github.js";
@@ -56,15 +56,15 @@ export class WorkflowRunner {
       harness?: CodingHarness;
       stateStore?: StateStore;
       git?: Partial<GitOperations>;
-      verify?: (cwd: string, commands: string[], limits?: { timeoutMs: number; maxOutputBytes: number }) => ReturnType<typeof runVerification>;
+      verify?: typeof runVerification;
       applyRecords?: typeof applyFinalizationRecords;
     }
   ) {
-    this.github = dependencies?.github ?? new GitHubClient(config.repository);
-    this.harness = dependencies?.harness ?? new CodexCliHarness();
-    this.stateStore = dependencies?.stateStore ?? new StateStore(config.statePath);
-    this.git = { ...productionGitOperations, ...dependencies?.git };
-    this.verify = dependencies?.verify ? dependencies.verify as typeof runVerification : runVerification;
+    this.github = guardOperations(dependencies?.github ?? new GitHubClient(config.repository));
+    this.harness = guardOperations(dependencies?.harness ?? new CodexCliHarness());
+    this.stateStore = guardOperations(dependencies?.stateStore ?? new StateStore(config.statePath));
+    this.git = guardOperations({ ...productionGitOperations, ...dependencies?.git });
+    this.verify = dependencies?.verify ?? runVerification;
     this.applyRecords = dependencies?.applyRecords ?? applyFinalizationRecords;
   }
 
@@ -168,7 +168,7 @@ export class WorkflowRunner {
         await this.block(state, issue, `Pre-flight still fails:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
         return;
       }
-      state = { ...state, blockedReason: undefined, updatedAt: new Date().toISOString() };
+      state = { ...state, state: state.plan ? "IMPLEMENTING" : "PLANNING", blockedReason: undefined, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     }
 
@@ -441,6 +441,8 @@ export class WorkflowRunner {
       const sha = await this.git.headSha(cwd);
       const changedFiles = await this.git.changedFilesBetween(cwd, `origin/${this.config.baseBranch}`, sha);
       const kinds = requiredSpecialVerifications(state, issue, changedFiles);
+      state = { ...state, requiredSpecialVerifications: kinds };
+      await this.stateStore.save(state);
       const failures: ReviewFinding[] = [];
 
       for (const kind of kinds) {
@@ -752,6 +754,7 @@ export class WorkflowRunner {
     };
     const updated: RunState = {
       ...state,
+      state: state.execution ? "IMPLEMENTING" : "PLANNING",
       ownerDecisions: [...state.ownerDecisions, decision],
       pendingDecision: undefined,
       updatedAt: new Date().toISOString()
@@ -770,9 +773,7 @@ export class WorkflowRunner {
   }
 
   private async block(state: RunState, issue: GitHubIssue, reason: string): Promise<RunState> {
-    let blocked = await this.stateStore.transition(state, "BLOCKED");
-    blocked = { ...blocked, blockedReason: reason, updatedAt: new Date().toISOString() };
-    await this.stateStore.save(blocked);
+    const blocked = await this.stateStore.transition({ ...state, blockedReason: reason }, "BLOCKED");
     await this.github.comment(issue.number, `## Workflow blocked\n\n${reason}\n\nResolve the blocker, then run \`resume\`.`);
     return blocked;
   }
@@ -782,16 +783,40 @@ export class WorkflowRunner {
   }
 
   private async withLock<T>(work: () => Promise<T>): Promise<T> {
+    assertSupportedPlatform();
     const lock = new ActiveRunLock(this.stateStore.lockPath);
     await lock.acquire();
-    const releaseOnSignal = async () => { await lock.release(); process.exit(130); };
-    process.once("SIGINT", releaseOnSignal);
-    process.once("SIGTERM", releaseOnSignal);
-    try { return await work(); } finally {
-      process.removeListener("SIGINT", releaseOnSignal);
-      process.removeListener("SIGTERM", releaseOnSignal);
+    const scope = new ExecutionScope();
+    let interrupted!: () => void;
+    const interruption = new Promise<void>((resolve) => { interrupted = resolve; });
+    const cancel = (signal: NodeJS.Signals) => {
+      process.exitCode = signal === "SIGINT" ? 130 : 143;
+      scope.cancel();
+      interrupted();
+    };
+    process.on("SIGINT", cancel);
+    process.on("SIGTERM", cancel);
+    const task = withinExecution(scope, async () => { const result = await work(); assertRunning(); return result; });
+    const settled = task.then(() => true, () => true);
+    const outcome = await Promise.race([task, interruption.then(() => { throw new RunCancelledError(); })])
+      .then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
+    // No new adapter call or durable mutation can begin after this point.
+    scope.cancel();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clean = await Promise.race([
+      Promise.all([settled, ...scope.processes].map((promise) => promise.catch(() => undefined))).then(() => true),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 2500); })
+    ]);
+    clearTimeout(timer);
+    try {
+      if (!clean || !scope.terminationConfirmed) throw new Error(`Shutdown could not be confirmed. Lock retained at ${lock.path}; inspect the process tree and last durable checkpoint before explicit recovery.`);
       await lock.release();
+    } finally {
+      process.removeListener("SIGINT", cancel);
+      process.removeListener("SIGTERM", cancel);
     }
+    if (!outcome.ok) throw outcome.error;
+    return outcome.value;
   }
 }
 
@@ -812,7 +837,7 @@ function verificationFailures(result: RunState["verification"]): ReviewFinding[]
     .map((check) => ({
       severity: "BLOCKER" as const,
       title: `Verification failed: ${check.command}`,
-      evidence: check.output.slice(-4000),
+      evidence: `${check.failure ?? "failed"}: ${check.output.slice(-4000) || "No command output"}`,
       requirement: "Configured repository verification must pass before review."
     }));
 }

@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { execa } from "execa";
+import { runProcess as execa } from "./process.js";
+import { assertRunning } from "./execution-scope.js";
 
 export async function isRepositoryClean(repositoryPath: string): Promise<boolean> {
   const { stdout } = await execa("git", ["status", "--porcelain"], { cwd: repositoryPath });
@@ -21,6 +22,7 @@ export async function createIssueWorktree(input: {
 }): Promise<void> {
   await ensureCleanRepository(input.repositoryPath);
   await execa("git", ["fetch", "origin", input.baseBranch], { cwd: input.repositoryPath, stdio: "inherit" });
+  assertRunning();
   await mkdir(dirname(resolve(input.worktreePath)), { recursive: true });
   await execa(
     "git",

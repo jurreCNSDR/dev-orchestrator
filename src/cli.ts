@@ -21,7 +21,7 @@ async function main(): Promise<void> {
     const config = await loadConfig(configPath);
     const store = new StateStore(config.statePath);
     const lock = await inspectLock(store.lockPath);
-    if (!lock) { console.log("No active workflow lock exists."); return; }
+    if (lock.status === "absent") { console.log("No active workflow lock exists."); return; }
     if (!args.includes("--confirm")) throw new Error(`Lock exists (${JSON.stringify(lock)}). Inspect the owner and repeat with --confirm only after confirming it is no longer running.`);
     await recoverLock(store.lockPath);
     console.log(`Removed stale workflow lock ${store.lockPath}.`);
@@ -29,9 +29,14 @@ async function main(): Promise<void> {
   }
 
   if (command === "status") {
-    const state = await new StateStore((await loadConfig(configPath)).statePath).load();
+    const store = new StateStore((await loadConfig(configPath)).statePath);
+    const lock = await inspectLock(store.lockPath);
+    if (lock.status !== "absent") console.error(`Workflow lock ${store.lockPath}: ${JSON.stringify(lock)}. Inspect the owner and descendants before recover-lock --confirm.`);
+    const guard = await inspectLock(`${store.lockPath}.guard`);
+    if (guard.status !== "absent") console.error(`Lock operation guard ${store.lockPath}.guard: ${JSON.stringify(guard)}. If stale, stop all workflow/recovery processes before manual removal.`);
+    const state = await store.load();
     if (!state) {
-      console.log("No saved workflow run.");
+      console.log(args.includes("--json") ? "null" : "No saved workflow run.");
       return;
     }
     console.log(args.includes("--json") ? JSON.stringify(state, null, 2) : formatRunStatus(state));
@@ -99,5 +104,5 @@ function valueAfter(args: string[], flag: string): string | undefined {
 
 main().catch((error) => {
   console.error(error instanceof Error ? error.message : error);
-  process.exitCode = 1;
+  process.exitCode ||= 1;
 });

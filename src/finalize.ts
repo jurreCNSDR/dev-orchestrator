@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rename, rm, writeFile, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { assertPublicHistoryClean } from "./public-history.js";
+import { assertRunning } from "./execution-scope.js";
 import type { ExecutionResult, ReviewFinding, WorkflowRequirements } from "./types.js";
 import type { VerificationResult } from "./verify.js";
 
@@ -114,6 +115,7 @@ async function replaceRecordsAtomically(records: Array<{ path: string; source: s
   const temporaryPaths: Array<string | undefined> = [];
   try {
     for (const [index, record] of records.entries()) {
+      assertRunning();
       if (record.source === record.content) continue;
       const temporaryDirectory = await mkdtemp(`${dirname(record.path)}/.finalize-`);
       const temporaryPath = `${temporaryDirectory}/${index}.tmp`;
@@ -127,6 +129,7 @@ async function replaceRecordsAtomically(records: Array<{ path: string; source: s
       }
     }
     for (const [index, record] of records.entries()) {
+      assertRunning();
       if (record.source !== record.content) await rename(temporaryPaths[index]!, record.path);
     }
   } finally {

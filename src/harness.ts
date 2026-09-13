@@ -1,7 +1,8 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execa } from "execa";
+import { runProcess as execa } from "./process.js";
+import { assertRunning } from "./execution-scope.js";
 import { z } from "zod";
 import type {
   ExecutionResult,
@@ -149,6 +150,7 @@ export class CodexCliHarness implements CodingHarness {
     sandbox: SandboxMode,
     profile: ModelInvocationProfile
   ): Promise<unknown> {
+    assertRunning();
     const dir = await mkdtemp(join(tmpdir(), "dev-orchestrator-"));
     const schemaPath = join(dir, "schema.json");
     const outputPath = join(dir, "output.json");
@@ -161,6 +163,7 @@ export class CodexCliHarness implements CodingHarness {
       args.push("--output-schema", schemaPath, "--output-last-message", outputPath, prompt);
 
       await execa("codex", args, { cwd, stdio: "inherit" });
+      assertRunning();
       const raw = await readFile(outputPath, "utf8");
       return schema.parse(JSON.parse(raw));
     } finally {

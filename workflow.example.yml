@@ -39,9 +39,10 @@ preflight:
     - git --version
     - codex --version
 
-# Applied identically to preflight and deterministic verification. String
-# commands are trusted owner-controlled shell configuration; argv arrays avoid
-# shell parsing when a command can be represented structurally.
+# Applied to combined stdout/stderr in preflight and deterministic verification.
+# Strings use argument parsing, not an implicit shell. Prefer argv arrays;
+# invoke [sh, -c, "..."] explicitly for trusted owner-controlled shell syntax.
+# maxOutputBytes must be >= 46 to fit the truncation marker. Overflow fails.
 commandLimits:
   timeoutMs: 120000
   maxOutputBytes: 262144

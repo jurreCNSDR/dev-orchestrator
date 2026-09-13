@@ -11,7 +11,7 @@ export async function runVerification(cwd: string, commands: CommandSpec[], limi
     try {
       const result = await runBoundedCommand(command, cwd, limits);
       const label = Array.isArray(command) ? command.join(" ") : command;
-      checks.push({ command: label, passed: result.passed, output: result.output });
+      checks.push({ command: label, passed: result.passed, output: result.output, failure: result.failure, exitCode: result.exitCode, truncated: result.truncated });
       if (!result.passed) return { passed: false, checks };
     } catch (error) {
       checks.push({

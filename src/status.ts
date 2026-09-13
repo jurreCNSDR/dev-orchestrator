@@ -83,7 +83,7 @@ function failedAttemptDetails(state: RunState): string {
     details.push(`${state.execution.status}: ${state.execution.summary || "no summary"}${state.execution.risks.length ? `; risks: ${state.execution.risks.join("; ")}` : ""}`);
   }
   const failedChecks = state.verification?.checks.filter((check) => !check.passed) ?? [];
-  details.push(...failedChecks.map((check) => `verification ${check.command}: ${compact(check.output)}`));
+  details.push(...failedChecks.map((check) => `verification ${check.command}: ${check.failure ?? "failed"} — ${compact(check.output)}`));
   details.push(...state.reviews.filter((record) => record.result.verdict === "FAIL").flatMap((record) => record.result.findings.filter(actionable).map((finding) => `review ${record.kind}: ${finding.title} — ${compact(finding.evidence)}`)));
   details.push(...state.specialVerifications.filter((record) => !record.result.passed).flatMap((record) => record.result.findings.filter(actionable).map((finding) => `${record.result.kind}: ${finding.title} — ${compact(finding.evidence)}`)));
   return details.length ? details.join(" | ") : "no structured failed attempt recorded";

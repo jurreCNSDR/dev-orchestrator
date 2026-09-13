@@ -181,10 +181,24 @@ v0.0.1 uses one atomic local JSON state file under `.dev-orchestrator/`.
 The configured state file has a sibling OS lock (`run.json.lock`). `run`,
 `run --backlog`, and `resume` acquire it before issue/backlog reads that can
 lead to mutations and hold it for the process-owned workflow. The lock is
-created exclusively and contains PID, start time and hostname. It is never
+created exclusively and contains PID, start time, OS hostname and an ownership
+token. Acquisition, release and recovery are serialized by an exclusive sibling
+`.lock.guard`; a crashed guard requires manual inspection/removal after stopping
+all workflow/recovery processes. Release validates the token and file identity.
+The active lock is never
 reclaimed automatically: inspect the metadata and remove it only through the
 explicit `recover-lock --confirm` owner action after confirming that process is
-gone. A contender performs no GitHub, harness, worktree or state mutation.
+gone, including descendants. Live local owners are refused. Empty/corrupt locks
+remain visible and support explicit recovery; unreadable locks block. A contender
+performs no GitHub, harness, worktree or state mutation.
+
+Execution supports macOS/Linux. SIGINT/SIGTERM cancels scheduling, interrupts
+polling, and terminates supervised command/Git/harness process groups, allowing
+one second after SIGTERM and one second after SIGKILL. The lock is released only
+after work settles and termination is confirmed. Otherwise it is retained with
+the last durable checkpoint. In-flight external actions can be ambiguous and must
+use the existing recovery/reconciliation path; interruption creates no success
+evidence. Process groups do not sandbox scripts that deliberately escape them.
 
 New state records use local schema version 1. Loads reject malformed,
 unversioned, incompatible, structurally invalid, or oversized records; such a
@@ -192,7 +206,17 @@ run is an actionable recovery/blocker condition and is never treated as
 completed. Saves use uniquely-created `0600` temporary files, sync contents,
 and atomically replace the target. Evidence and collection limits prevent a
 single record from becoming an unbounded log; safe evidence fields are marked
-when truncated.
+when truncated. Reads require a regular, non-symlink file and consume at most
+1 MiB plus one detection byte. Limits are 1 MiB serialized state, 16,000 UTF-8
+bytes per ordinary string, 256 KiB per command output, 100 collection entries,
+and 20 decision options/record destinations. Commands/argv, policy, paths and
+owner decisions are never truncated. Publication states require passing evidence
+matching the implementation SHA, applicable review/special gates and complete
+execution; merge-ready/completed states also require final SHA and PR metadata.
+Conditional special-verification gate selection is persisted. Decision consumption
+and blocker creation are single durable updates. Saves sync the parent directory
+where supported after replacement. Pre-rename failure preserves the prior state;
+post-rename failure may leave the complete new checkpoint and requires inspection.
 
 Persist meaningful execution facts such as:
 
@@ -388,9 +412,13 @@ The exact commands are repository configuration.
 
 Preflight and deterministic verification share conservative per-command limits
 (120 seconds and 256 KiB captured output by default). Timeout, non-zero exit,
-and output-limit termination are failures; captured output includes a stable
-truncation marker. Commands may be strings (trusted owner-controlled shell
-configuration for compatibility) or argv arrays (no shell parsing).
+and combined stdout/stderr overflow are failures, including overflow with exit
+code zero. Captured output includes a stable truncation marker within the byte
+cap (minimum 46 bytes), without splitting UTF-8 characters. Commands may be
+strings using the existing argument parser or argv arrays; neither implicitly
+invokes a shell. Shell syntax requires an explicit trusted `sh -c` invocation.
+Verification persists failure reason, exit code and truncation status separately
+from captured output, so silent timeouts remain diagnosable.
 
 ### Special verification
 

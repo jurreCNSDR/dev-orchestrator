@@ -4,6 +4,7 @@ import type { RunState } from "../src/types.js";
 
 function state(overrides: Partial<RunState> = {}): RunState {
   return {
+    schemaVersion: 1,
     repository: "owner/repository",
     repositoryPath: "/tmp/repository",
     issueNumber: 5,
@@ -75,7 +76,7 @@ describe("run status formatter", () => {
     }));
     expect(output).toContain("Blocked handoff:");
     expect(output).toContain("completed evidence: plan");
-    expect(output).toContain("failed attempt details: verification pnpm test: test failed");
+    expect(output).toContain("failed attempt details: verification pnpm test: failed — test failed");
     expect(output).toContain("retry history: 1 review remediation cycle(s), 2 verification remediation cycle(s)");
     expect(output).toContain("Resolve the blocker or decide how to proceed, then run resume.");
   });

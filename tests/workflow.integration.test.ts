@@ -28,6 +28,7 @@ afterEach(async () => {
 describe("workflow integration", () => {
   it("runs a normal issue through review remediation and finalization", async () => {
     const fixture = await createFixture();
+    fixture.config.validation = [[process.execPath, "-e", "process.exit(0)"]];
     const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
     const harness = new FakeHarness({ reviewDefectFirst: true });
     const github = new FakeGitHub(fixture.issue);
@@ -217,7 +218,7 @@ describe("workflow integration", () => {
     const github = new FakeGitHub(fixture.issue);
     let verificationCalls = 0;
     let interrupted = false;
-    const verify = async (cwd: string, commands: string[]) => {
+    const verify: typeof runVerification = async (cwd, commands) => {
       verificationCalls += 1;
       if (verificationCalls === 2 && !interrupted) {
         interrupted = true;
