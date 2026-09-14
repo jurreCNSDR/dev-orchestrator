@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig } from "./config.js";
+import { formatResolvedPaths, normalizeConfigPaths, resolveRepositoryPaths } from "./paths.js";
 import { WorkflowRunner } from "./runner.js";
 import { StateStore } from "./state.js";
 import { parseRunArguments } from "./cli-args.js";
@@ -45,6 +46,7 @@ async function main(): Promise<void> {
 
   if (command === "refine") {
     const config = await loadConfig(configPath);
+    console.log(`Resolved repository paths:\n${formatResolvedPaths(await normalizeConfigPaths(config))}`);
     await refineIssue(config, refineTarget!, {
       github: new GitHubClient(config.repository),
       harness: new CodexCliHarness()
@@ -56,6 +58,7 @@ async function main(): Promise<void> {
     const issueNumber = parseRunArguments(args);
     if (issueNumber === undefined) throw new Error("policy requires exactly one issue number.");
     const config = await loadConfig(configPath);
+    console.log(`Resolved repository paths:\n${formatResolvedPaths(await normalizeConfigPaths(config))}`);
     const issue = await new GitHubClient(config.repository).getIssue(issueNumber);
     const policy = compileIssueExecutionPolicy(issue.body, config);
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(policy)}`);
@@ -64,6 +67,10 @@ async function main(): Promise<void> {
 
   if (["run", "resume"].includes(command)) {
     const config = await loadConfig(configPath);
+    // Fail fast on repository/record boundary violations before the workflow
+    // lock, preflight, or any Git/harness/finalization write. The runner
+    // re-validates and prints the same normalized summary per run.
+    await resolveRepositoryPaths(config);
     const runner = new WorkflowRunner(config);
     const watch = args.includes("--watch");
     const pollSeconds = Number(valueAfter(args, "--poll-seconds") ?? "30");

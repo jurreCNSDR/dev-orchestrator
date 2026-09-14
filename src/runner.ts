@@ -1,5 +1,5 @@
-import { access } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { access, realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { ExecutionScope, assertRunning, assertSupportedPlatform, guardOperations, interruptibleSleep as sleep, withinExecution, RunCancelledError } from "./execution-scope.js";
 import type { OrchestratorConfig } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
@@ -13,6 +13,7 @@ import {
   type GitOperations
 } from "./git.js";
 import { runVerification } from "./verify.js";
+import { formatResolvedPaths, normalizeConfigPaths, resolvedPathMismatch, type ResolvedRepositoryPaths } from "./paths.js";
 import {
   implementPrompt,
   planPrompt,
@@ -70,6 +71,7 @@ export class WorkflowRunner {
 
   async runNext(options: RunnerOptions = {}): Promise<void> {
     return this.withLock(async () => {
+      await this.normalizeConfiguredPaths();
       await this.assertNoActiveRun();
       const item = await getNextBacklogItem(this.config.repositoryPath, this.config.backlogPath);
       await this.runIssueLocked(item.issueNumber, options);
@@ -80,7 +82,20 @@ export class WorkflowRunner {
     return this.withLock(() => this.runIssueLocked(issueNumber, options));
   }
 
+  /**
+   * Resolve and validate repository/record boundaries before preflight and
+   * before any Git, harness or finalization write. Normalizes the active
+   * configuration in place so every downstream consumer (preflight, worktree,
+   * verification, finalization evidence checks) uses the same canonical
+   * repository root and repository-relative record paths.
+   */
+  private async normalizeConfiguredPaths(): Promise<ResolvedRepositoryPaths> {
+    return normalizeConfigPaths(this.config);
+  }
+
   private async runIssueLocked(issueNumber: number, options: RunnerOptions = {}): Promise<void> {
+    const resolved = await this.normalizeConfiguredPaths();
+    console.log(`Resolved repository paths:\n${formatResolvedPaths(resolved)}`);
     await this.assertNoActiveRun();
     const issue = await this.github.getIssue(issueNumber);
     const policy = compileIssueExecutionPolicy(issue.body, this.config);
@@ -90,6 +105,11 @@ export class WorkflowRunner {
       schemaVersion: 1,
       repository: this.config.repository,
       repositoryPath: this.config.repositoryPath,
+      resolvedPaths: {
+        repositoryRoot: resolved.repositoryRoot,
+        backlogRel: resolved.backlogRel,
+        changelogRel: resolved.changelogRel
+      },
       issueNumber: issue.number,
       issueTitle: issue.title,
       state: "PREFLIGHT",
@@ -122,14 +142,63 @@ export class WorkflowRunner {
     }
   }
 
+  /**
+   * A configuration edit between run and resume must not silently redirect
+   * the run at a different repository or record files. Compare the
+   * re-resolved configuration against the paths persisted at creation,
+   * before any GitHub read, preflight, harness or Git use. Returns the state
+   * to continue with, or null after recording a BLOCKED handoff. Runs saved
+   * before path boundaries existed carry no record: when their repository
+   * still resolves to the same canonical root the current record is adopted,
+   * otherwise the run blocks like any other mismatch.
+   */
+  private async checkResumePaths(state: RunState, resolved: ResolvedRepositoryPaths): Promise<RunState | null> {
+    const saved = state.resolvedPaths;
+    if (saved?.repositoryRoot && saved.backlogRel && saved.changelogRel) {
+      const mismatch = resolvedPathMismatch(resolved, {
+        repositoryRoot: saved.repositoryRoot,
+        backlogRel: saved.backlogRel,
+        changelogRel: saved.changelogRel
+      });
+      if (mismatch) {
+        await this.block(state, { number: state.issueNumber },
+          `Configured repository paths no longer match the saved run for #${state.issueNumber}: ${mismatch}. Restore the configuration paths the run was created with, then resume.`);
+        return null;
+      }
+      return state;
+    }
+    const savedRoot = await realpath(resolve(process.cwd(), state.repositoryPath)).catch(() => null);
+    if (savedRoot !== resolved.repositoryRoot) {
+      await this.block(state, { number: state.issueNumber },
+        `Configured repository root no longer matches the saved run for #${state.issueNumber} (saved: ${state.repositoryPath}, configured: ${resolved.repositoryRoot}). This run predates path-boundary enforcement and cannot be migrated. Restore the configuration repository path the run was created with, then resume.`);
+      return null;
+    }
+    const migrated: RunState = {
+      ...state,
+      resolvedPaths: {
+        repositoryRoot: resolved.repositoryRoot,
+        backlogRel: resolved.backlogRel,
+        changelogRel: resolved.changelogRel
+      },
+      updatedAt: new Date().toISOString()
+    };
+    await this.stateStore.save(migrated);
+    return migrated;
+  }
+
   async resume(options: RunnerOptions = {}): Promise<void> {
     return this.withLock(() => this.resumeLocked(options));
   }
 
   private async resumeLocked(options: RunnerOptions = {}): Promise<void> {
+    const resolved = await this.normalizeConfiguredPaths();
+    console.log(`Resolved repository paths:\n${formatResolvedPaths(resolved)}`);
     let state = await this.stateStore.load();
     if (!state) throw new Error("No saved workflow run exists.");
     if (isFinished(state.state)) throw new Error(`Run #${state.issueNumber} is already ${state.state}.`);
+    const continued = await this.checkResumePaths(state, resolved);
+    if (!continued) return;
+    state = continued;
 
     const issue = await this.github.getIssue(state.issueNumber);
     const merged = mergePolicyFloor(state.policy, compileIssueExecutionPolicy(issue.body, this.config));
@@ -263,6 +332,7 @@ export class WorkflowRunner {
       state = { ...state, worktreePath, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     }
+    console.log(`Resolved worktree path:\n${worktreePath}`);
 
     if (!(await pathExists(worktreePath))) {
       if (state.baseSha) {
@@ -772,7 +842,7 @@ export class WorkflowRunner {
     }
   }
 
-  private async block(state: RunState, issue: GitHubIssue, reason: string): Promise<RunState> {
+  private async block(state: RunState, issue: Pick<GitHubIssue, "number">, reason: string): Promise<RunState> {
     const blocked = await this.stateStore.transition({ ...state, blockedReason: reason }, "BLOCKED");
     await this.github.comment(issue.number, `## Workflow blocked\n\n${reason}\n\nResolve the blocker, then run \`resume\`.`);
     return blocked;

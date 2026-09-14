@@ -531,6 +531,17 @@ A blocked handoff should explain:
 - Planning/review remain read-only.
 - GitHub owner decisions are authenticated by repository ownership.
 - Destructive Git operations are not part of normal workflow.
+- Repository/record path boundaries are enforced before preflight: the
+  configured repository must be an existing Git worktree top level (not a
+  symlink), backlog/changelog paths must resolve beneath that root, absolute
+  escapes and `..` traversal are rejected, symlinked record targets are
+  rejected, and canonical containment is re-checked after symlink resolution.
+  A `.git` file must exhibit linked-worktree shape (`commondir`/`gitdir`
+  back-pointing at that file); record files must be readable. Resume compares
+  the re-resolved configuration against the paths persisted at creation and
+  blocks on mismatch (pre-boundary runs migrate only when the saved
+  repository still resolves to the same root). The normalized repository,
+  worktree and record paths are printed before any write-capable execution.
 - Dev Orchestrator self-modification or authority expansion always requires explicit owner approval.
 
 ---

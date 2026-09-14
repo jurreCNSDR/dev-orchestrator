@@ -1,4 +1,8 @@
 repository: jurreCNSDR/roi-calculator
+# repositoryPath must be the top level of an existing Git worktree (never a
+# symlink). backlogPath/changelogPath must resolve beneath it: absolute
+# escapes, path traversal and symlinked record targets are rejected before
+# preflight, and the normalized paths are printed before write-capable work.
 repositoryPath: /absolute/path/to/roi-calculator
 statePath: .dev-orchestrator/run.json
 backlogPath: docs/BACKLOG.md

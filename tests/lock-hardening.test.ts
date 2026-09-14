@@ -12,7 +12,18 @@ afterEach(async () => {
   for (const child of children.splice(0)) if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await once(child, "exit"); }
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
-async function fixture() { const root = await mkdtemp(join(tmpdir(), "lock-hardening-")); roots.push(root); return root; }
+async function fixture() {
+  const root = await mkdtemp(join(tmpdir(), "lock-hardening-"));
+  roots.push(root);
+  // Runner fixtures must satisfy repository/record path boundaries: a Git
+  // worktree marker plus the configured record files. Lock-only tests ignore
+  // these files.
+  await mkdir(join(root, ".git"), { recursive: true });
+  await writeFile(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+  await writeFile(join(root, "BACKLOG.md"), "# Backlog\n");
+  await writeFile(join(root, "CHANGELOG.md"), "# Changelog\n");
+  return root;
+}
 function worker(root: string, mode = "run", behavior = "hold") {
   const child = fork(new URL("./fixtures/runner-process.ts", import.meta.url), [root, mode, behavior], { execArgv: ["--import", "tsx"], stdio: ["ignore", "pipe", "pipe", "ipc"] });
   children.push(child);

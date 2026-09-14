@@ -43,6 +43,7 @@ const stateSchema = z.object({
   schemaVersion: z.literal(1), repository: nonempty, repositoryPath: nonempty, issueNumber: z.number().int().positive(), issueTitle: text,
   state: z.enum(["IDLE", "SELECTING", "PREFLIGHT", "PLANNING", "WAITING_FOR_OWNER", "IMPLEMENTING", "VERIFYING", "SPECIAL_VERIFYING", "REVIEWING", "SECURITY_REVIEWING", "FIXING", "FINAL_VERIFY", "FINALIZING", "READY_TO_MERGE", "COMPLETED", "BLOCKED", "FAILED", "CANCELLED"]),
   branch: nonempty, worktreePath: nonempty.optional(),
+  resolvedPaths: z.object({ repositoryRoot: nonempty, backlogRel: nonempty, changelogRel: nonempty }).strict().optional(),
   policy: z.object({
     requirements, provenance: z.record(requirements.keyof(), z.enum(["repository-default", "issue-override", "inferred", "conservative-default"])).optional(),
     validation: z.array(CommandSpecSchema).max(100).optional(), risk: z.enum(["low", "normal", "high"]), dependencies: z.array(z.number().int().positive()).max(100)

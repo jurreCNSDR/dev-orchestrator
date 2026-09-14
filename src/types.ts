@@ -196,6 +196,17 @@ export interface RunState {
   schemaVersion: 1;
   repository: string;
   repositoryPath: string;
+  /**
+   * Canonical repository/record paths resolved when the run was created.
+   * Resume blocks when the current configuration no longer matches these,
+   * so a config edit cannot silently redirect a run at another repository.
+   * Absent only on runs saved before path-boundary enforcement.
+   */
+  resolvedPaths?: {
+    repositoryRoot: string;
+    backlogRel: string;
+    changelogRel: string;
+  };
   issueNumber: number;
   issueTitle: string;
   state: WorkflowState;
