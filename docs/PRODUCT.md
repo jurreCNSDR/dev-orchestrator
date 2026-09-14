@@ -402,6 +402,82 @@ After v0.0.1 is trustworthy, evaluate in roughly this order based on real pain:
 - local inference workers;
 - hosted persistence and team coordination.
 
+### Hypothesis: optimize successful trajectories, not headline model quality
+
+For long-horizon engineering work, the relevant unit of performance is not a single model answer. It is the complete trajectory from issue understanding through planning, implementation, tool use, verification, remediation and final review.
+
+A cheaper or free model may be the better default worker when it is sufficiently reliable at bounded implementation steps, even if a frontier model scores higher on generic or one-shot coding benchmarks. Conversely, a very capable model that frequently loses scope, stops early, mishandles tools or requires human recovery may be more expensive per successfully completed issue.
+
+The product should therefore test a routing ladder rather than assume one globally best model:
+
+```text
+work item
+  ↓
+classify role / risk / required capability
+  ↓
+cheapest approved worker likely to clear the role threshold
+  ↓
+deterministic verification
+  ↓
+pass ───────────────→ independent review / next stage
+  ↓ fail / stall / repeated remediation
+structured handoff
+  ↓
+stronger approved worker
+  ↓
+verification again
+  ↓
+frontier escalation only when the cheaper route cannot safely complete
+```
+
+The thesis to validate is:
+
+> **A reliable low-cost worker plus evidence-driven escalation can achieve near-frontier completion quality at materially lower cost than assigning every stage to a frontier model.**
+
+This must remain evidence-driven. Free-model status, public benchmark rank, provider marketing and anecdotal enthusiasm are discovery signals only; they are not routing policy.
+
+### Hypothesis: harness quality can change model rankings
+
+Coding performance is a property of the **model + harness + prompt/context strategy + tools + verification loop**, not the model alone. The same model may perform materially differently in OpenCode, Codex, Claude Code or another agent scaffold.
+
+Repository-specific evaluation should therefore compare routes such as `OpenCode + model A` against `Codex + model B`, not merely compare bare model names. Harness-specific tool reliability, structured-output compliance, isolation, cancellation and session behaviour belong in the score.
+
+### Evaluation dimensions for long-horizon coding
+
+When model evaluation becomes active product work, prioritize real completed engineering trajectories and measure at minimum:
+
+- issue completion rate without owner intervention;
+- longest successful autonomous trajectory before owner intervention;
+- first-pass deterministic verification rate;
+- final deterministic verification rate;
+- independent-review defect/blocker rate;
+- remediation cycles required;
+- scope violations and unnecessary file changes;
+- tool/permission/structured-output failures;
+- premature completion or false-success claims;
+- interruption and recovery behaviour;
+- context exhaustion/stall frequency;
+- wall-clock time;
+- input/output/cache usage where available;
+- total known or estimated cost per successfully completed issue.
+
+Public benchmarks such as SWE-Bench-family and terminal/agent benchmarks can help shortlist candidates, but they should not outrank repository-specific evidence.
+
+### Initial model-routing candidates to test
+
+OpenCode's free models make it possible to test the routing thesis with almost no marginal inference cost. Candidate roles should be treated as hypotheses, not hardcoded product decisions:
+
+- **MiMo-V2.5 Free** — candidate dependable default implementation/remediation worker;
+- **Muse Spark 1.3 Contributor Free** — candidate higher-capability free worker for complex implementation or escalation;
+- **Big Pickle** — candidate repository-analysis, implementation and second-opinion worker;
+- **Ling 3.0 Flash Fin Free** — candidate fast bounded executor/reviewer where its specialization does not hurt quality;
+- **Nemotron 3 Ultra Free** — experimental route whose real harness reliability should be validated before trust;
+- **Nemotron 3.5 Lightning Free** — candidate cheap router/triage/simple-task worker rather than primary long-horizon engineer;
+- **Kimi** — candidate strong economical paid/open-weight escalation tier;
+- **OpenAI and Claude frontier models** — candidate final escalation, complex reasoning and/or independent-review tiers where cheaper routes do not clear the required threshold.
+
+The default route must not be selected from this list until representative repository tasks have been replayed under comparable harness conditions.
+
 No item above should enter the implementation backlog merely because it is described here.
 
 ---
