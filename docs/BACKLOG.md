@@ -60,9 +60,9 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 
 ## Security and performance hardening before dogfooding
 
-- [ ] #9 — Prevent concurrent workflow runs with an active-run lock
-- [ ] #10 — Bound preflight and verification command execution
-- [ ] #11 — Validate and bound persisted workflow state
+- [x] #9 — Prevent concurrent workflow runs with an active-run lock
+- [x] #10 — Bound preflight and verification command execution
+- [x] #11 — Validate and bound persisted workflow state
 - [ ] #12 — Enforce repository and record path boundaries
 - [ ] #13 — Reduce GitHub API pagination and polling overhead
 - [ ] #14 — Bound prompt, diff, and workflow evidence payloads
