@@ -404,6 +404,7 @@ Workers are replaceable execution capacity. Workflow authority and durable state
 - [ ] Preserve explicit model pinning and deterministic routing for users who do not want adaptive selection.
 - [ ] Track model/provider regressions over time and automatically make a route ineligible when it falls below a configured quality floor.
 - [ ] Evaluate local models against the same repository-specific thresholds before granting them higher-risk roles.
+- [ ] Evaluate a bounded local cybersecurity-specialist worker class: compare a strong general/coding model with one or two specialist models such as RedSage/Dolphin Cyber on seeded repository vulnerabilities and isolated security-lab targets; pair models with deterministic tools (for example Semgrep, CodeQL, Trivy/OSV, ZAP and Nuclei where appropriate); measure detection/reproduction rate, false positives, patch correctness, regression-test quality, runtime and cost; and only grant `security-review` or isolated `security-lab` roles when a local route clears the configured threshold without weakening sandbox or authority boundaries.
 
 ### v0.5.0 release boundary
 
