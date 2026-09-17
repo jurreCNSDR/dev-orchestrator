@@ -154,7 +154,7 @@ describe("repository and record path boundaries", () => {
       repositoryPath,
       backlogPath: "docs/BACKLOG.md",
       changelogPath: "docs/CHANGELOG.md"
-    })).rejects.toThrow(/escapes the repository root/);
+    })).rejects.toThrow(/symlink/);
   });
 
   it("rejects missing record files before preflight", async () => {
@@ -312,6 +312,73 @@ describe("repository and record path boundaries", () => {
     })).rejects.toThrow(/linked-worktree admin dir/);
   });
 
+  it("rejects a forged linked-worktree admin dir outside any worktrees folder", async () => {
+    const root = await temporaryRoot();
+    const victim = await createRepo(root, "victim");
+    const attacker = join(root, "attacker");
+    const admin = join(attacker, "admin");
+    await mkdir(join(attacker, "docs"), { recursive: true });
+    await mkdir(admin, { recursive: true });
+    // Forged shape: commondir points at the victim, gitdir back-points at
+    // the attacker, all from an attacker-owned directory that is not under
+    // any commondir worktrees folder.
+    await writeFile(join(admin, "commondir"), join(victim, ".git"), "utf8");
+    await writeFile(join(attacker, ".git"), `gitdir: ${admin}\n`, "utf8");
+    await writeFile(join(admin, "gitdir"), join(attacker, ".git"), "utf8");
+    await writeFile(join(attacker, "docs", "BACKLOG.md"), "# Backlog\n", "utf8");
+    await writeFile(join(attacker, "docs", "CHANGELOG.md"), "# Changelog\n", "utf8");
+    await expect(resolveRepositoryPaths({
+      repositoryPath: attacker,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    })).rejects.toThrow(/worktrees/);
+  });
+
+  it("rejects an oversized .git pointer file", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = join(root, "repo");
+    await mkdir(join(repositoryPath, "docs"), { recursive: true });
+    await writeFile(join(repositoryPath, ".git"), `${"gitdir: x".padEnd(5000, "x")}\n`, "utf8");
+    await writeFile(join(repositoryPath, "docs", "BACKLOG.md"), "# Backlog\n", "utf8");
+    await writeFile(join(repositoryPath, "docs", "CHANGELOG.md"), "# Changelog\n", "utf8");
+    await expect(resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    })).rejects.toThrow(/bounded regular file/);
+  });
+
+  it("rejects existing record paths reached through a linked directory", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const outside = join(root, "outside");
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, "note.md"), "outside\n", "utf8");
+    await mkdir(join(repositoryPath, "docs", "sub"), { recursive: true });
+    await rm(join(repositoryPath, "docs", "sub"), { recursive: true });
+    await symlink(outside, join(repositoryPath, "docs", "sub"));
+    await expect(resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/sub/note.md",
+      changelogPath: "docs/CHANGELOG.md"
+    })).rejects.toThrow(/symlink/);
+  });
+
+  it("rejects missing record paths reached through a linked directory", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const outside = join(root, "outside");
+    await mkdir(outside, { recursive: true });
+    await mkdir(join(repositoryPath, "docs", "sub"), { recursive: true });
+    await rm(join(repositoryPath, "docs", "sub"), { recursive: true });
+    await symlink(outside, join(repositoryPath, "docs", "sub"));
+    // The ancestor link must be reported, not a plain missing-file error.
+    await expect(resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/sub/missing.md",
+      changelogPath: "docs/CHANGELOG.md"
+    })).rejects.toThrow(/ancestor is a symlink/);
+  });
   it("rejects a .git file pointing at a missing gitdir", async () => {
     const root = await temporaryRoot();
     const repositoryPath = join(root, "repo");
@@ -539,7 +606,7 @@ describe("resume path-boundary enforcement", () => {
     expect(state.blockedReason).not.toContain("no longer match");
   });
 
-  it("migrates runs saved before path boundaries when the repository is unchanged", async () => {
+  it("blocks legacy runs even when the repository is unchanged", async () => {
     const root = await temporaryRoot();
     const repositoryPath = await createRepo(root);
     const config = baseConfig(root, repositoryPath);
@@ -548,10 +615,11 @@ describe("resume path-boundary enforcement", () => {
     const adapters = countingAdapters();
     await new WorkflowRunner(config, { ...adapters, stateStore }).resume();
 
-    expect(adapters.fetchedIssues).toEqual([1]);
+    expect(adapters.fetchedIssues).toEqual([]);
     const state = (await stateStore.load())!;
-    expect(state.resolvedPaths?.repositoryRoot).toBeDefined();
-    expect(state.blockedReason ?? "").not.toContain("no longer match");
+    expect(state.resolvedPaths).toBeUndefined();
+    expect(state.state).toBe("BLOCKED");
+    expect(adapters.harnessCalls).toEqual([]);
   });
 
   it("blocks pre-boundary runs whose repository no longer matches", async () => {
@@ -566,7 +634,7 @@ describe("resume path-boundary enforcement", () => {
 
     const blocked = (await stateStore.load())!;
     expect(blocked.state).toBe("BLOCKED");
-    expect(blocked.blockedReason).toContain("predates path-boundary enforcement");
+    expect(blocked.blockedReason).toContain("predates repository path-boundary enforcement");
     expect(adapters.fetchedIssues).toEqual([]);
     expect(adapters.harnessCalls).toEqual([]);
   });

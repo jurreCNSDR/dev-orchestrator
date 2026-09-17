@@ -536,11 +536,15 @@ A blocked handoff should explain:
   symlink), backlog/changelog paths must resolve beneath that root, absolute
   escapes and `..` traversal are rejected, symlinked record targets are
   rejected, and canonical containment is re-checked after symlink resolution.
-  A `.git` file must exhibit linked-worktree shape (`commondir`/`gitdir`
-  back-pointing at that file); record files must be readable. Resume compares
+  A `.git` file must identify an admin directory directly beneath its canonical
+  common directory's `worktrees/`, with a regular HEAD and a `gitdir` back-pointer
+  to that file. Reference reads are no-follow and capped at 4096 bytes.
+  Record files must be readable. Finalization checks containment again before
+  preparation, application, temporary-file creation and replacement; these checks
+  do not provide a filesystem sandbox against concurrent hostile swaps. Resume compares
   the re-resolved configuration against the paths persisted at creation and
-  blocks on mismatch (pre-boundary runs migrate only when the saved
-  repository still resolves to the same root). The normalized repository,
+  blocks on mismatch; runs without persisted resolved paths always block and
+  require owner inspection and a fresh run. The normalized repository,
   worktree and record paths are printed before any write-capable execution.
 - Dev Orchestrator self-modification or authority expansion always requires explicit owner approval.
 

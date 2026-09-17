@@ -1,5 +1,6 @@
 import { mkdtemp, readFile, rename, rm, writeFile, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { assertWorktreeRecordBounds } from "./paths.js";
 import { assertPublicHistoryClean } from "./public-history.js";
 import { assertRunning } from "./execution-scope.js";
 import type { ExecutionResult, ReviewFinding, WorkflowRequirements } from "./types.js";
@@ -39,6 +40,7 @@ export interface FinalizationRecordInput {
 }
 
 export async function prepareFinalizationRecords(input: FinalizationRecordInput): Promise<{
+  repositoryRoot: string;
   sourceBacklog: string;
   sourceChangelog: string;
   backlogPath: string;
@@ -48,6 +50,7 @@ export async function prepareFinalizationRecords(input: FinalizationRecordInput)
 }> {
   const backlogPath = resolve(input.repositoryPath, input.backlogPath);
   const changelogPath = resolve(input.repositoryPath, input.changelogPath);
+  await assertWorktreeRecordBounds(input.repositoryPath, { backlogAbs: backlogPath, changelogAbs: changelogPath });
   const [currentBacklog, currentChangelog] = await Promise.all([readFile(backlogPath, "utf8"), readFile(changelogPath, "utf8")]);
   const backlog = input.sourceBacklog ?? currentBacklog;
   const changelog = input.sourceChangelog ?? currentChangelog;
@@ -91,17 +94,19 @@ export async function prepareFinalizationRecords(input: FinalizationRecordInput)
     }
   })]);
 
-  return { sourceBacklog: backlog, sourceChangelog: changelog, backlogPath, backlog: backlogResult, changelogPath, changelog: changelogResult };
+  return { repositoryRoot: input.repositoryPath, sourceBacklog: backlog, sourceChangelog: changelog, backlogPath, backlog: backlogResult, changelogPath, changelog: changelogResult };
 }
 
 export async function applyFinalizationRecords(records: Awaited<ReturnType<typeof prepareFinalizationRecords>>): Promise<void> {
+  const guard = () => assertWorktreeRecordBounds(records.repositoryRoot, { backlogAbs: records.backlogPath, changelogAbs: records.changelogPath });
+  await guard();
   const current = await Promise.all([readFile(records.backlogPath, "utf8"), readFile(records.changelogPath, "utf8")]);
   if (![records.sourceBacklog, records.backlog].includes(current[0])) throw new Error("Backlog changed during finalization preparation; refusing to overwrite an external edit.");
   if (![records.sourceChangelog, records.changelog].includes(current[1])) throw new Error("Changelog changed during finalization preparation; refusing to overwrite an external edit.");
   await replaceRecordsAtomically([
     { path: records.backlogPath, source: records.sourceBacklog, content: records.backlog },
     { path: records.changelogPath, source: records.sourceChangelog, content: records.changelog }
-  ]);
+  ], guard);
 }
 
 export async function validateFinalizationRecords(records: Awaited<ReturnType<typeof prepareFinalizationRecords>>): Promise<void> {
@@ -111,12 +116,13 @@ export async function validateFinalizationRecords(records: Awaited<ReturnType<ty
   }
 }
 
-async function replaceRecordsAtomically(records: Array<{ path: string; source: string; content: string }>): Promise<void> {
+async function replaceRecordsAtomically(records: Array<{ path: string; source: string; content: string }>, guard: () => Promise<void>): Promise<void> {
   const temporaryPaths: Array<string | undefined> = [];
   try {
     for (const [index, record] of records.entries()) {
       assertRunning();
       if (record.source === record.content) continue;
+      await guard();
       const temporaryDirectory = await mkdtemp(`${dirname(record.path)}/.finalize-`);
       const temporaryPath = `${temporaryDirectory}/${index}.tmp`;
       temporaryPaths[index] = temporaryPath;
@@ -130,6 +136,7 @@ async function replaceRecordsAtomically(records: Array<{ path: string; source: s
     }
     for (const [index, record] of records.entries()) {
       assertRunning();
+      await guard();
       if (record.source !== record.content) await rename(temporaryPaths[index]!, record.path);
     }
   } finally {

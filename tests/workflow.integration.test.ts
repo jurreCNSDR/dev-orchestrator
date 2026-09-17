@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile, rename, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
@@ -26,6 +26,27 @@ afterEach(async () => {
 });
 
 describe("workflow integration", () => {
+  it("blocks a directory swap inside record application without outside writes", async () => {
+    const fixture = await createFixture();
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const outside = join(fixture.root, "outside");
+    await mkdir(outside);
+    await writeFile(join(outside, "BACKLOG.md"), "outside backlog");
+    await writeFile(join(outside, "CHANGELOG.md"), "outside changelog");
+    const applyRecords: typeof applyFinalizationRecords = async (records) => {
+      const docs = join(records.repositoryRoot, "docs");
+      await rename(docs, `${docs}-original`);
+      await symlink(outside, docs);
+      await applyFinalizationRecords(records);
+    };
+    await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore, applyRecords }).runNext();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect((await stateStore.load())?.blockedReason).toContain("boundary check failed");
+    expect(await readFile(join(outside, "BACKLOG.md"), "utf8")).toBe("outside backlog");
+    expect(await readFile(join(outside, "CHANGELOG.md"), "utf8")).toBe("outside changelog");
+    expect(github.createdPullRequests).toEqual([]);
+  });
   it("runs a normal issue through review remediation and finalization", async () => {
     const fixture = await createFixture();
     fixture.config.validation = [[process.execPath, "-e", "process.exit(0)"]];

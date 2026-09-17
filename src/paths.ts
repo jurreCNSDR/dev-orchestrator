@@ -1,7 +1,11 @@
 import { constants } from "node:fs";
-import { access, lstat, readFile, realpath, stat } from "node:fs/promises";
+import { access, lstat, open, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readBoundedFile } from "./bounded-file.js";
 import type { OrchestratorConfig } from "./config.js";
+
+/** Size cap for tiny git reference files (`.git` pointers, commondir/gitdir). */
+const SMALL_REF_BYTES = 4096;
 
 export class InvalidRepositoryPathError extends Error {
   constructor(message: string) {
@@ -34,6 +38,19 @@ function fail(message: string): never {
 }
 
 /**
+ * Read a tiny git reference file with explicit bounds and no symlink
+ * following. Anything unreadable, oversized or non-regular fails closed.
+ */
+async function readSmallRef(path: string, what: string, repositoryRoot: string): Promise<string> {
+  try {
+    const { data } = await readBoundedFile(path, SMALL_REF_BYTES);
+    return data.toString("utf8");
+  } catch {
+    fail(`${what} is not readable as a bounded regular file (${path}): ${repositoryRoot}`);
+  }
+}
+
+/**
  * Resolve and validate the configured repository and record paths before any
  * Git, harness or finalization write occurs.
  *
@@ -49,7 +66,12 @@ function fail(message: string): never {
  *   outside the repository are rejected even through intermediate directories.
  * - Record paths must reference existing, readable regular files. Missing or
  *   unreadable files fail here with an actionable message rather than
- *   mid-finalization.
+ *   mid-finalization. For missing files every ancestor up to the repository
+ *   root must be contained, symlink-free and a directory.
+ * - Finalization re-validates both records against the worktree root
+ *   immediately before reading or writing them
+ *   (`assertWorktreeRecordBounds`), since the pre-run check cannot cover
+ *   the harness window.
  */
 export async function resolveRepositoryPaths(input: RepositoryPathInput): Promise<ResolvedRepositoryPaths> {
   const baseDir = input.baseDir ?? process.cwd();
@@ -76,7 +98,12 @@ async function resolveRepositoryRoot(configured: string, baseDir: string): Promi
   }
   if (info.isSymbolicLink()) fail(`Configured repository path is a symlink and is rejected by policy: ${lexical}`);
   if (!info.isDirectory()) fail(`Configured repository path is not a directory: ${lexical}`);
-  const repositoryRoot = await realpath(lexical);
+  let repositoryRoot: string;
+  try {
+    repositoryRoot = await realpath(lexical);
+  } catch {
+    fail(`Configured repository path cannot be resolved (it may have been removed): ${lexical}`);
+  }
   await assertWorktreeMarker(repositoryRoot);
   return repositoryRoot;
 }
@@ -110,7 +137,7 @@ async function assertWorktreeMarker(repositoryRoot: string): Promise<void> {
     return;
   }
   if (info.isFile()) {
-    const content = await readFile(marker, "utf8").catch(() => "");
+    const content = await readSmallRef(marker, "Worktree .git pointer", repositoryRoot);
     const prefix = "gitdir:";
     if (!content.startsWith(prefix)) fail(`Configured repository path is not an existing Git worktree (unexpected .git file): ${repositoryRoot}`);
     await assertLinkedWorktreeShape(repositoryRoot, marker, content.slice(prefix.length).trim());
@@ -122,10 +149,12 @@ async function assertWorktreeMarker(repositoryRoot: string): Promise<void> {
 /**
  * A linked worktree's `.git` file must point at a real worktree admin dir:
  * a directory (never a symlink) containing `commondir` and `gitdir` files,
- * where `commondir` resolves to an existing directory and `gitdir`
- * back-points at this repository's own `.git` file. An existence-only check
- * accepts a spoofed `.git` file pointing at an unrelated repository's `.git`
- * directory, so the full shape is required here.
+ * where `commondir` resolves to an existing directory, the admin dir itself
+ * sits directly under that directory's `worktrees/` folder, it carries its
+ * own `HEAD`, and `gitdir` back-points at this repository's `.git` file.
+ * Existence-only checks accept a forged admin dir (for example
+ * `commondir=/victim/.git` with `gitdir=/attacker/.git` in an
+ * attacker-owned directory), so the full shape is required here.
  */
 async function assertLinkedWorktreeShape(repositoryRoot: string, marker: string, gitdirRef: string): Promise<void> {
   if (!gitdirRef) fail(`Configured repository path is not an existing Git worktree (empty gitdir reference): ${repositoryRoot}`);
@@ -151,16 +180,37 @@ async function assertLinkedWorktreeShape(repositoryRoot: string, marker: string,
       fail(`Configured repository path worktree ${name} is not a regular file (${entry}): ${repositoryRoot}`);
     }
   }
-  const commondir = (await readFile(join(target, "commondir"), "utf8").catch(() => "")).trim();
+  const commondir = (await readSmallRef(join(target, "commondir"), "Worktree commondir reference", repositoryRoot)).trim();
   if (!commondir) fail(`Configured repository path worktree commondir reference is empty: ${repositoryRoot}`);
+  let commondirInfo;
   try {
-    const commondirInfo = await lstat(resolve(target, commondir));
-    if (!commondirInfo.isDirectory()) fail(`Configured repository path worktree commondir is not a directory (${commondir}): ${repositoryRoot}`);
-  } catch (error) {
-    if (error instanceof InvalidRepositoryPathError) throw error;
+    commondirInfo = await lstat(resolve(target, commondir));
+  } catch {
     fail(`Configured repository path worktree commondir does not exist (${commondir}): ${repositoryRoot}`);
   }
-  const backPointer = (await readFile(join(target, "gitdir"), "utf8").catch(() => "")).trim();
+  if (!commondirInfo.isDirectory()) fail(`Configured repository path worktree commondir is not a directory (${commondir}): ${repositoryRoot}`);
+  let adminReal: string;
+  let commondirReal: string;
+  try {
+    adminReal = await realpath(target);
+    commondirReal = await realpath(resolve(target, commondir));
+  } catch {
+    fail(`Configured repository path worktree admin dir cannot be resolved: ${repositoryRoot}`);
+  }
+  const placement = relative(commondirReal, adminReal).split(sep);
+  if (placement.length !== 2 || placement[0] !== "worktrees" || !placement[1] || placement[1] === "..") {
+    fail(`Configured repository path worktree admin dir is not directly under its commondir worktrees folder (${adminReal}): ${repositoryRoot}`);
+  }
+  let headInfo;
+  try {
+    headInfo = await lstat(join(target, "HEAD"));
+  } catch {
+    fail(`Configured repository path worktree admin dir is missing HEAD (${join(target, "HEAD")}): ${repositoryRoot}`);
+  }
+  if (headInfo.isSymbolicLink() || !headInfo.isFile()) {
+    fail(`Configured repository path worktree HEAD is not a regular file (${join(target, "HEAD")}): ${repositoryRoot}`);
+  }
+  const backPointer = (await readSmallRef(join(target, "gitdir"), "Worktree gitdir back-pointer", repositoryRoot)).trim();
   if (!backPointer) fail(`Configured repository path worktree gitdir back-pointer is empty: ${repositoryRoot}`);
   let backPointsAtMarker = false;
   try {
@@ -178,16 +228,15 @@ async function resolveRecordPath(kind: string, configured: string, repositoryRoo
   // resolve() keeps absolute record paths absolute and joins relative ones
   // beneath the repository root.
   const lexical = resolve(repositoryRoot, configured);
+  if (!isOutsideRoot(repositoryRoot, lexical)) await assertContainedAncestors(kind, configured, lexical, repositoryRoot);
   let link;
   try {
     link = await lstat(lexical);
   } catch {
     // Without an on-disk target there is no canonical location, so the
-    // lexical location must already be contained.
-    if (isOutsideRoot(repositoryRoot, lexical)) {
-      fail(`Configured ${kind} path escapes the repository root (${repositoryRoot}): ${configured}`);
-    }
-    await requireContainedParent(kind, configured, lexical, repositoryRoot);
+    // lexical location and every ancestor up to the repository root must
+    // already be contained and symlink-free.
+    await assertContainedAncestors(kind, configured, lexical, repositoryRoot);
     fail(`Configured ${kind} path does not exist: ${lexical}`);
   }
   if (link.isSymbolicLink()) fail(`Configured ${kind} path is a symlink and is rejected by policy: ${lexical}`);
@@ -195,7 +244,12 @@ async function resolveRecordPath(kind: string, configured: string, repositoryRoo
   // Canonical containment is authoritative: it judges absolute paths by where
   // they actually resolve (tolerating equivalent prefixes such as /var versus
   // /private/var) while rejecting escapes through linked directories.
-  const canonical = await realpath(lexical);
+  let canonical: string;
+  try {
+    canonical = await realpath(lexical);
+  } catch {
+    fail(`Configured ${kind} path cannot be resolved (it may have been removed): ${lexical}`);
+  }
   if (isOutsideRoot(repositoryRoot, canonical)) {
     fail(`Configured ${kind} path escapes the repository root (${repositoryRoot}): ${configured}`);
   }
@@ -205,8 +259,13 @@ async function resolveRecordPath(kind: string, configured: string, repositoryRoo
     fail(`Configured ${kind} path is not readable: ${lexical}`);
   }
   // Confirm the target is still a regular file after symlink resolution.
-  const target = await stat(canonical);
-  if (!target.isFile()) fail(`Configured ${kind} path is not a regular file: ${lexical}`);
+  try {
+    const target = await stat(canonical);
+    if (!target.isFile()) fail(`Configured ${kind} path is not a regular file: ${lexical}`);
+  } catch (error) {
+    if (error instanceof InvalidRepositoryPathError) throw error;
+    fail(`Configured ${kind} path cannot be inspected (it may have been removed): ${lexical}`);
+  }
   return canonical;
 }
 
@@ -215,18 +274,81 @@ function isOutsideRoot(repositoryRoot: string, candidate: string): boolean {
   return outward === "" || outward === ".." || outward.startsWith(`..${sep}`) || isAbsolute(outward);
 }
 
-async function requireContainedParent(kind: string, configured: string, lexical: string, repositoryRoot: string): Promise<void> {
-  const parent = dirname(lexical);
-  const outward = relative(repositoryRoot, parent);
-  if (outward !== "" && (outward === ".." || outward.startsWith(`..${sep}`) || isAbsolute(outward))) {
-    fail(`Configured ${kind} path escapes the repository root (${repositoryRoot}): ${configured}`);
+/**
+ * Walk every ancestor of a missing record path up to (excluding) the
+ * repository root. Checking only the immediate parent misses nested links
+ * such as `docs/sub` pointing outside while the record itself is absent:
+ * each existing component must be contained, symlink-free and a directory.
+ * Missing components are skipped so the walk still reaches the root.
+ */
+async function assertContainedAncestors(kind: string, configured: string, lexical: string, repositoryRoot: string): Promise<void> {
+  let dir = dirname(lexical);
+  for (let depth = 0; depth < 256; depth++) {
+    if (dir === repositoryRoot) return;
+    if (isOutsideRoot(repositoryRoot, dir)) {
+      fail(`Configured ${kind} path escapes the repository root (${repositoryRoot}): ${configured}`);
+    }
+    let info;
+    try {
+      info = await lstat(dir);
+    } catch {
+      dir = dirname(dir);
+      continue;
+    }
+    if (info.isSymbolicLink()) fail(`Configured ${kind} path ancestor is a symlink and is rejected by policy: ${dir}`);
+    if (!info.isDirectory()) fail(`Configured ${kind} path ancestor is not a directory: ${dir}`);
+    dir = dirname(dir);
   }
+  fail(`Configured ${kind} path ancestry is too deep to validate: ${lexical}`);
+}
+
+/**
+ * Re-validate finalization record paths against the worktree root immediately
+ * before they are read or written. The pre-run check cannot cover the harness
+ * window: a swapped worktree or symlinked records directory between that
+ * check and finalization would otherwise redirect record mutation outside
+ * the worktree. Every violation fails closed.
+ */
+export async function assertWorktreeRecordBounds(
+  worktreeRoot: string,
+  records: { backlogAbs: string; changelogAbs: string }
+): Promise<void> {
+  let root: string;
   try {
-    const parentLink = await lstat(parent);
-    if (parentLink.isSymbolicLink()) fail(`Configured ${kind} path parent is a symlink and is rejected by policy: ${parent}`);
-  } catch (error) {
-    if (error instanceof InvalidRepositoryPathError) throw error;
-    // Parent itself is missing; the missing-file error below is more actionable.
+    if (!(await lstat(worktreeRoot)).isDirectory()) fail(`Finalization worktree is not an unlinked directory: ${worktreeRoot}`);
+    root = await realpath(worktreeRoot);
+  } catch {
+    fail(`Finalization worktree cannot be resolved (it may have been removed): ${worktreeRoot}`);
+  }
+  for (const [kind, candidate] of [["backlog", records.backlogAbs], ["changelog", records.changelogAbs]] as const) {
+    let link;
+    try {
+      link = await lstat(candidate);
+    } catch {
+      fail(`Finalization record ${kind} is missing: ${candidate}`);
+    }
+    if (link.isSymbolicLink()) fail(`Finalization record ${kind} is a symlink and is rejected by policy: ${candidate}`);
+    if (!link.isFile()) fail(`Finalization record ${kind} is not a regular file: ${candidate}`);
+    let canonical: string;
+    try {
+      canonical = await realpath(candidate);
+    } catch {
+      fail(`Finalization record ${kind} cannot be resolved: ${candidate}`);
+    }
+    if (isOutsideRoot(root, canonical)) {
+      fail(`Finalization record ${kind} escapes the worktree (${root}): ${candidate}`);
+    }
+    // Open without following symlinks: the last check as close as possible
+    // to the actual record read/write.
+    let handle;
+    try {
+      handle = await open(candidate, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      if (!(await handle.stat()).isFile()) fail(`Finalization record is not a regular file: ${candidate}`);
+    } catch {
+      await handle?.close();
+      fail(`Finalization record ${kind} is not openable without following symlinks: ${candidate}`);
+    }
+    await handle.close();
   }
 }
 
