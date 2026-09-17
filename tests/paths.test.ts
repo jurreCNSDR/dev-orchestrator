@@ -13,6 +13,8 @@ import {
 } from "../src/paths.js";
 import { WorkflowRunner } from "../src/runner.js";
 import { StateStore } from "../src/state.js";
+import { expectedIssueWorktreePath, parseWorktreeListPorcelainZ } from "../src/git-identity.js";
+import { commitAll, createIssueWorktree, isRepositoryClean } from "../src/git.js";
 import type { OrchestratorConfig } from "../src/config.js";
 import type { GitHubPort } from "../src/github.js";
 import type { CodingHarness } from "../src/harness.js";
@@ -86,7 +88,7 @@ describe("repository and record path boundaries", () => {
       backlogPath: "../outside.md",
       changelogPath: "docs/CHANGELOG.md",
       baseDir: root
-    })).rejects.toThrow(/escapes the repository root/);
+    })).rejects.toThrow(/path traversal/);
   });
 
   it("rejects absolute escape paths", async () => {
@@ -450,9 +452,49 @@ describe("repository and record path boundaries", () => {
   });
 });
 
+function countingAdapters() {
+  const fetchedIssues: number[] = [];
+  const comments: string[] = [];
+  const harnessCalls: string[] = [];
+  const github: GitHubPort = {
+    getIssue: async (issueNumber: number) => {
+      fetchedIssues.push(issueNumber);
+      return { number: issueNumber, title: "Fixture", body: "", state: "open" };
+    },
+    comment: async (_issueNumber: number, body: string) => {
+      comments.push(body);
+    },
+    latestDecision: async () => null,
+    findOpenPullRequestForIssue: async () => null,
+    createPullRequest: async () => ({ number: 1, url: "https://example.test/pulls/1" })
+  };
+  const plan: PlanResult = {
+    status: "READY",
+    plan: ["Fixture plan."],
+    affectedAreas: ["fixture"],
+    risks: [],
+    verificationPlan: []
+  };
+  const failHarness = async (stage: string): Promise<never> => {
+    harnessCalls.push(stage);
+    throw new Error(`Unexpected harness stage ${stage}.`);
+  };
+  const harness: CodingHarness = {
+    refine: async () => failHarness("refine"),
+    plan: async () => {
+      harnessCalls.push("plan");
+      return plan;
+    },
+    implement: async () => failHarness("implement"),
+    review: async () => failHarness("review"),
+    remediate: async () => failHarness("remediate"),
+    verify: async () => failHarness("verify")
+  };
+  return { fetchedIssues, comments, harnessCalls, github, harness };
+}
+
 describe("resume path-boundary enforcement", () => {
-  function baseConfig(root: string, repositoryPath: string, backlogPath = "docs/BACKLOG.md"): OrchestratorConfig {
-    return {
+  function baseConfig(root: string, repositoryPath: string, backlogPath = "docs/BACKLOG.md"): OrchestratorConfig {    return {
       repository: "example/repository",
       repositoryPath,
       statePath: join(root, "state", "run.json"),
@@ -504,48 +546,7 @@ describe("resume path-boundary enforcement", () => {
     };
   }
 
-  function countingAdapters() {
-    const fetchedIssues: number[] = [];
-    const comments: string[] = [];
-    const harnessCalls: string[] = [];
-    const github: GitHubPort = {
-      getIssue: async (issueNumber: number) => {
-        fetchedIssues.push(issueNumber);
-        return { number: issueNumber, title: "Fixture", body: "", state: "open" };
-      },
-      comment: async (_issueNumber: number, body: string) => {
-        comments.push(body);
-      },
-      latestDecision: async () => null,
-      findOpenPullRequestForIssue: async () => null,
-      createPullRequest: async () => ({ number: 1, url: "https://example.test/pulls/1" })
-    };
-    const plan: PlanResult = {
-      status: "READY",
-      plan: ["Fixture plan."],
-      affectedAreas: ["fixture"],
-      risks: [],
-      verificationPlan: []
-    };
-    const failHarness = async (stage: string): Promise<never> => {
-      harnessCalls.push(stage);
-      throw new Error(`Unexpected harness stage ${stage}.`);
-    };
-    const harness: CodingHarness = {
-      refine: async () => failHarness("refine"),
-      plan: async () => {
-        harnessCalls.push("plan");
-        return plan;
-      },
-      implement: async () => failHarness("implement"),
-      review: async () => failHarness("review"),
-      remediate: async () => failHarness("remediate"),
-      verify: async () => failHarness("verify")
-    };
-    return { fetchedIssues, comments, harnessCalls, github, harness };
-  }
-
-  it("blocks resume before any GitHub read when the repository changed", async () => {
+  it("rejects resume locally when the repository changed", async () => {
     const root = await temporaryRoot();
     const first = await createRepo(root, "first");
     await createRepo(root, "second");
@@ -564,16 +565,16 @@ describe("resume path-boundary enforcement", () => {
         changelogRel: resolved.changelogRel
       }
     }));
+    const before = await readFile(stateStore.statePath, "utf8");
     const adapters = countingAdapters();
-    await new WorkflowRunner(config, { ...adapters, stateStore }).resume();
+    await expect(new WorkflowRunner(config, { ...adapters, stateStore }).resume())
+      .rejects.toBeInstanceOf(InvalidRepositoryPathError);
 
-    const blocked = (await stateStore.load())!;
-    expect(blocked.state).toBe("BLOCKED");
-    expect(blocked.blockedReason).toContain("no longer match");
+    // Local rejection only: byte-identical checkpoint, zero remote traffic.
+    expect(await readFile(stateStore.statePath, "utf8")).toBe(before);
     expect(adapters.fetchedIssues).toEqual([]);
+    expect(adapters.comments).toEqual([]);
     expect(adapters.harnessCalls).toEqual([]);
-    expect(adapters.comments).toHaveLength(1);
-    expect(adapters.comments[0]).toContain("Workflow blocked");
   });
 
   it("continues resume when the saved paths still match", async () => {
@@ -606,36 +607,507 @@ describe("resume path-boundary enforcement", () => {
     expect(state.blockedReason).not.toContain("no longer match");
   });
 
-  it("blocks legacy runs even when the repository is unchanged", async () => {
+  it("rejects legacy runs without touching the checkpoint", async () => {
     const root = await temporaryRoot();
     const repositoryPath = await createRepo(root);
     const config = baseConfig(root, repositoryPath);
     const stateStore = new StateStore(config.statePath);
     await stateStore.save(savedState({ repositoryPath }));
+    const before = await readFile(stateStore.statePath, "utf8");
     const adapters = countingAdapters();
-    await new WorkflowRunner(config, { ...adapters, stateStore }).resume();
+    await expect(new WorkflowRunner(config, { ...adapters, stateStore }).resume())
+      .rejects.toThrow(/predates repository path-boundary enforcement/);
 
+    expect(await readFile(stateStore.statePath, "utf8")).toBe(before);
     expect(adapters.fetchedIssues).toEqual([]);
-    const state = (await stateStore.load())!;
-    expect(state.resolvedPaths).toBeUndefined();
-    expect(state.state).toBe("BLOCKED");
+    expect(adapters.comments).toEqual([]);
     expect(adapters.harnessCalls).toEqual([]);
   });
 
-  it("blocks pre-boundary runs whose repository no longer matches", async () => {
+  it("rejects legacy runs whose repository no longer matches", async () => {
     const root = await temporaryRoot();
     const first = await createRepo(root, "first");
     await createRepo(root, "second");
     const config = baseConfig(root, join(root, "second"));
     const stateStore = new StateStore(config.statePath);
     await stateStore.save(savedState({ repositoryPath: first }));
+    const before = await readFile(stateStore.statePath, "utf8");
     const adapters = countingAdapters();
-    await new WorkflowRunner(config, { ...adapters, stateStore }).resume();
+    await expect(new WorkflowRunner(config, { ...adapters, stateStore }).resume())
+      .rejects.toThrow(/predates repository path-boundary enforcement/);
 
-    const blocked = (await stateStore.load())!;
-    expect(blocked.state).toBe("BLOCKED");
-    expect(blocked.blockedReason).toContain("predates repository path-boundary enforcement");
+    expect(await readFile(stateStore.statePath, "utf8")).toBe(before);
     expect(adapters.fetchedIssues).toEqual([]);
+    expect(adapters.comments).toEqual([]);
     expect(adapters.harnessCalls).toEqual([]);
+  });
+
+  it("restores a waiting owner gate after configuration is restored", async () => {
+    const root = await temporaryRoot();
+    const first = await createRepo(root, "first");
+    await createRepo(root, "second");
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath: first,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    });
+    const decision = {
+      category: "scope" as const,
+      question: "May implementation proceed?",
+      recommendation: "Yes.",
+      durability: "issue-only" as const
+    };
+    const saved = savedState({
+      repositoryPath: first,
+      state: "WAITING_FOR_OWNER",
+      // Match the conservative floor so policy merge preserves the gate.
+      policy: {
+        requirements: {
+          normalImplementationFlow: true,
+          ownerDecisionFirst: false,
+          freshIndependentReview: true,
+          adversarialSecurityReview: false,
+          browserVerification: "no",
+          migrationVerification: "no",
+          externalServiceVerification: "no",
+          productionCredentialsRequired: false,
+          ownerMergeRequired: true
+        },
+        validation: [],
+        risk: "normal",
+        dependencies: []
+      },
+      plan: { status: "NEEDS_OWNER" as const, plan: ["Fixture plan."], affectedAreas: ["fixture"], risks: [], verificationPlan: [], decision },
+      pendingDecision: decision,
+      resolvedPaths: {
+        repositoryRoot: resolved.repositoryRoot,
+        backlogRel: resolved.backlogRel,
+        changelogRel: resolved.changelogRel
+      }
+    });
+    const mismatched = baseConfig(root, join(root, "second"));
+    const mismatchedStore = new StateStore(mismatched.statePath);
+    await mismatchedStore.save(saved);
+    const before = await readFile(mismatchedStore.statePath, "utf8");
+    await expect(new WorkflowRunner(mismatched, { ...countingAdapters(), stateStore: mismatchedStore }).resume())
+      .rejects.toBeInstanceOf(InvalidRepositoryPathError);
+    // Stage and pending decision survive the rejection byte-identically.
+    expect(await readFile(mismatchedStore.statePath, "utf8")).toBe(before);
+
+    // Restored configuration returns to the original owner gate instead of
+    // inferring IMPLEMENTING: no decision posted, harness never implements.
+    const restored = baseConfig(root, first);
+    const restoredStore = new StateStore(restored.statePath);
+    await restoredStore.save({ ...saved, repositoryPath: first });
+    const adapters = countingAdapters();
+    await expect(new WorkflowRunner(restored, { ...adapters, stateStore: restoredStore }).resume())
+      .rejects.toThrow(/No owner `\/decision/);
+    const recovered = (await restoredStore.load())!;
+    expect(recovered.state).toBe("WAITING_FOR_OWNER");
+    expect(recovered.pendingDecision).toMatchObject({ question: "May implementation proceed?" });
+    expect(recovered.ownerDecisions).toEqual([]);
+    expect(adapters.harnessCalls).not.toContain("implement");
+  });
+
+  it("preserves an ambiguous-write blocker across mismatch and restore", async () => {
+    const root = await temporaryRoot();
+    const first = await createRepo(root, "first");
+    await createRepo(root, "second");
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath: first,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    });
+    const ambiguity = "The previous implementation process ended with uncommitted changes but no completed structured result.";
+    const saved = savedState({
+      repositoryPath: first,
+      state: "BLOCKED",
+      blockedReason: ambiguity,
+      plan: { status: "READY" as const, plan: ["Fixture plan."], affectedAreas: ["fixture"], risks: [], verificationPlan: [] },
+      resolvedPaths: {
+        repositoryRoot: resolved.repositoryRoot,
+        backlogRel: resolved.backlogRel,
+        changelogRel: resolved.changelogRel
+      }
+    });
+    const mismatched = baseConfig(root, join(root, "second"));
+    const mismatchedStore = new StateStore(mismatched.statePath);
+    await mismatchedStore.save(saved);
+    const before = await readFile(mismatchedStore.statePath, "utf8");
+    await expect(new WorkflowRunner(mismatched, { ...countingAdapters(), stateStore: mismatchedStore }).resume())
+      .rejects.toBeInstanceOf(InvalidRepositoryPathError);
+    expect(await readFile(mismatchedStore.statePath, "utf8")).toBe(before);
+
+    // Restored configuration resumes the original ambiguity handoff instead
+    // of replacing it: no worktree exists, so recovery reports unavailability
+    // while retaining the original explanation.
+    const restored = baseConfig(root, first);
+    const restoredStore = new StateStore(restored.statePath);
+    await restoredStore.save(saved);
+    const adapters = countingAdapters();
+    await new WorkflowRunner(restored, { ...adapters, stateStore: restoredStore }).resume();
+    const recovered = (await restoredStore.load())!;
+    expect(recovered.state).toBe("BLOCKED");
+    expect(recovered.blockedReason).toContain(ambiguity);
+    expect(recovered.blockedReason).toContain("unavailable");
+    expect(adapters.harnessCalls).toEqual([]);
+  });
+
+  it("restores a finalizing run after mismatch without redoing implementation", async () => {
+    const root = await temporaryRoot();
+    const first = await createRepo(root, "first");
+    await createRepo(root, "second");
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(first, ["remote", "add", "origin", bare]);
+    await git(first, ["push", "-u", "origin", "main"]);
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath: first,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    });
+    // Real linked worktree at the exact expected location, on the expected branch.
+    const worktreePath = expectedIssueWorktreePath(resolved.repositoryRoot, 1);
+    await mkdir(join(worktreePath, ".."), { recursive: true });
+    await git(first, ["worktree", "add", "-b", "issue/1-fixture", worktreePath]);
+    const reviewedSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: worktreePath })).stdout.trim();
+    const publicationReady = savedState({
+      repositoryPath: first,
+      state: "FINAL_VERIFY",
+      branch: "issue/1-fixture",
+      worktreePath,
+      // Match the conservative floor so policy merge preserves the checkpoint.
+      policy: {
+        requirements: {
+          normalImplementationFlow: true,
+          ownerDecisionFirst: false,
+          freshIndependentReview: true,
+          adversarialSecurityReview: false,
+          browserVerification: "no",
+          migrationVerification: "no",
+          externalServiceVerification: "no",
+          productionCredentialsRequired: false,
+          ownerMergeRequired: true
+        },
+        validation: [],
+        risk: "normal",
+        dependencies: []
+      },
+      baseSha: reviewedSha,
+      implementationSha: reviewedSha,
+      verificationSha: reviewedSha,
+      reviewedSha,
+      plan: { status: "READY" as const, plan: ["Fixture plan."], affectedAreas: ["fixture"], risks: [], verificationPlan: [] },
+      execution: { status: "COMPLETED" as const, summary: "Did the fixture change.", validation: [], risks: [] },
+      verification: { passed: true, checks: [] },
+      resolvedPaths: {
+        repositoryRoot: resolved.repositoryRoot,
+        backlogRel: resolved.backlogRel,
+        changelogRel: resolved.changelogRel
+      }
+    });
+
+    // Mismatch rejects locally with the checkpoint untouched.
+    const mismatched = baseConfig(root, join(root, "second"));
+    const mismatchedStore = new StateStore(mismatched.statePath);
+    await mismatchedStore.save(publicationReady);
+    const before = await readFile(mismatchedStore.statePath, "utf8");
+    await expect(new WorkflowRunner(mismatched, { ...countingAdapters(), stateStore: mismatchedStore }).resume())
+      .rejects.toBeInstanceOf(InvalidRepositoryPathError);
+    expect(await readFile(mismatchedStore.statePath, "utf8")).toBe(before);
+
+    // Restored configuration continues through finalization to a
+    // merge-ready PR without redoing reviewed implementation work.
+    const restored = baseConfig(root, first);
+    const restoredStore = new StateStore(restored.statePath);
+    await restoredStore.save(publicationReady);
+    const adapters = countingAdapters();
+    adapters.harness.review = async () => {
+      adapters.harnessCalls.push("review");
+      return { verdict: "PASS", findings: [] };
+    };
+    await new WorkflowRunner(restored, { ...adapters, stateStore: restoredStore }).resume();
+    const continued = (await restoredStore.load())!;
+    expect(continued.state).toBe("READY_TO_MERGE");
+    expect(continued.finalSha).toBeDefined();
+    expect(continued.pullRequest).toMatchObject({ number: 1 });
+    expect(adapters.harnessCalls).not.toContain("implement");
+    expect(adapters.harnessCalls).not.toContain("remediate");
+  });
+});
+
+describe("git worktree identity", () => {
+  const NUL = String.fromCharCode(0);
+
+  async function withPoisonedEnv(env: NodeJS.ProcessEnv, work: () => Promise<void>): Promise<void> {
+    const previous = new Map<string, string | undefined>();
+    for (const key of Object.keys(env)) {
+      previous.set(key, process.env[key]);
+      process.env[key] = env[key];
+    }
+    try {
+      await work();
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  it("rejects a forged common-directory pointer", async () => {
+    const root = await temporaryRoot();
+    const attacker = await createRepo(root, "attacker");
+    const victim = await createRepo(root, "victim");
+    await writeFile(join(attacker, ".git", "commondir"), join(victim, ".git"), "utf8");
+    await expect(resolveRepositoryPaths({
+      repositoryPath: attacker,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    })).rejects.toBeInstanceOf(InvalidRepositoryPathError);
+  });
+
+  it("rejects a repository whose core.worktree points elsewhere", async () => {
+    const root = await temporaryRoot();
+    const attacker = await createRepo(root, "attacker");
+    const victim = await createRepo(root, "victim");
+    await git(attacker, ["config", "core.worktree", victim]);
+    await expect(resolveRepositoryPaths({
+      repositoryPath: attacker,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    })).rejects.toBeInstanceOf(InvalidRepositoryPathError);
+  });
+
+  it("rejects a non-repository containing only .git/HEAD", async () => {
+    const root = await temporaryRoot();
+    const fake = join(root, "fake");
+    await mkdir(join(fake, ".git"), { recursive: true });
+    await writeFile(join(fake, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await mkdir(join(fake, "docs"), { recursive: true });
+    await writeFile(join(fake, "docs", "BACKLOG.md"), "# Backlog\n", "utf8");
+    await writeFile(join(fake, "docs", "CHANGELOG.md"), "# Changelog\n", "utf8");
+    await expect(resolveRepositoryPaths({
+      repositoryPath: fake,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    })).rejects.toBeInstanceOf(InvalidRepositoryPathError);
+  });
+
+  it("accepts a repository with unborn HEAD", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = join(root, "unborn");
+    await mkdir(join(repositoryPath, "docs"), { recursive: true });
+    await git(repositoryPath, ["init", "-b", "main"]);
+    await writeFile(join(repositoryPath, "docs", "BACKLOG.md"), "# Backlog\n", "utf8");
+    await writeFile(join(repositoryPath, "docs", "CHANGELOG.md"), "# Changelog\n", "utf8");
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    });
+    expect(resolved.backlogRel).toBe(join("docs", "BACKLOG.md"));
+  });
+
+  it("parses NUL-delimited worktree records exactly", async () => {
+    const sha = "a".repeat(40);
+    const output = [
+      `worktree /tmp/with space`,
+      `HEAD ${sha}`,
+      "branch refs/heads/feature/x",
+      "",
+      "worktree /tmp/detached",
+      `HEAD ${sha}`,
+      "detached",
+      ""
+    ].join(NUL);
+    const records = parseWorktreeListPorcelainZ(output);
+    expect(records).toHaveLength(2);
+    expect(records[0]).toMatchObject({ path: "/tmp/with space", head: sha, branch: "feature/x" });
+    expect(records[1]).toMatchObject({ path: "/tmp/detached", detached: true, branch: null });
+    const newlinePath = `/tmp/with${String.fromCharCode(10)}newline`;
+    const newlineRecords = parseWorktreeListPorcelainZ(
+      [`worktree ${newlinePath}`, `HEAD ${sha}`, "branch refs/heads/main", ""].join(NUL)
+    );
+    expect(newlineRecords).toHaveLength(1);
+    expect(newlineRecords[0]?.path).toBe(newlinePath);
+    expect(() => parseWorktreeListPorcelainZ(`worktree /tmp/x${NUL}mystery field${NUL}`))
+      .toThrow(/Unrecognized git worktree list entry/);
+    expect(() => parseWorktreeListPorcelainZ(`worktree /tmp/x${NUL}`))
+      .toThrow(/Incomplete git worktree list entry/);
+  });
+
+  it("validates identity under hostile environment overrides", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const decoy = await createRepo(root, "decoy");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, ".gitconfig"), `[core]\n\tworktree = ${decoy}\n`, "utf8");
+    await withPoisonedEnv({
+      HOME: home,
+      GIT_DIR: join(decoy, ".git"),
+      GIT_WORK_TREE: decoy,
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.worktree",
+      GIT_CONFIG_VALUE_0: decoy
+    }, async () => {
+      const resolved = await resolveRepositoryPaths({
+        repositoryPath,
+        backlogPath: "docs/BACKLOG.md",
+        changelogPath: "docs/CHANGELOG.md"
+      });
+      expect(resolved.backlogRel).toBe(join("docs", "BACKLOG.md"));
+      // Execution still targets the validated repository, not the decoy:
+      // the decoy is left dirty while the real repository reports clean.
+      await writeFile(join(decoy, "dirty.txt"), "decoy\n", "utf8");
+      expect(await isRepositoryClean(repositoryPath)).toBe(true);
+      expect(await isRepositoryClean(decoy)).toBe(false);
+    });
+  });
+
+  it("creates worktrees in the validated repository under hostile overrides", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const decoy = await createRepo(root, "decoy");
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
+    const worktreePath = join(root, "worktrees", "wt-1");
+    await withPoisonedEnv({
+      GIT_DIR: join(decoy, ".git"),
+      GIT_WORK_TREE: decoy,
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.worktree",
+      GIT_CONFIG_VALUE_0: decoy
+    }, async () => {
+      await createIssueWorktree({ repositoryPath, baseBranch: "main", branch: "issue/1-x", worktreePath });
+    });
+    const listed = (await execFileAsync("git", ["worktree", "list", "--porcelain"], { cwd: repositoryPath })).stdout;
+    expect(listed).toContain(worktreePath);
+    expect(listed).not.toContain(decoy);
+  });
+
+  it("commits land in the validated repository under hostile overrides", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const decoy = await createRepo(root, "decoy");
+    const before = (await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: decoy })).stdout.trim();
+    await writeFile(join(repositoryPath, "hostile.txt"), "real\n", "utf8");
+    await withPoisonedEnv({
+      GIT_DIR: join(decoy, ".git"),
+      GIT_WORK_TREE: decoy,
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.worktree",
+      GIT_CONFIG_VALUE_0: decoy
+    }, async () => {
+      await commitAll(repositoryPath, "hostile env commit");
+    });
+    const after = (await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: decoy })).stdout.trim();
+    expect(after).toBe(before);
+    const log = (await execFileAsync("git", ["log", "--oneline", "-1"], { cwd: repositoryPath })).stdout;
+    expect(log).toContain("hostile env commit");
+  });
+
+  it("blocks a pre-created worktree symlink before any harness write", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const decoy = await createRepo(root, "decoy");
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    });
+    const worktreePath = expectedIssueWorktreePath(resolved.repositoryRoot, 1);
+    await mkdir(join(worktreePath, ".."), { recursive: true });
+    await symlink(decoy, worktreePath);
+    const sentinel = join(decoy, "sentinel.txt");
+    const config = {
+      repository: "example/repository",
+      repositoryPath,
+      statePath: join(root, "state", "run.json"),
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md",
+      baseBranch: "main",
+      maxReviewCycles: 2,
+      maxVerificationRemediations: 1,
+      validation: [],
+      preflight: { requiredEnv: [], commands: [] as string[] },
+      modelPolicy: {}
+    };
+    const adapters = countingAdapters();
+    const harness = {
+      ...adapters.harness,
+      implement: async (cwd: string) => {
+        await writeFile(join(cwd, "sentinel.txt"), "redirected\n", "utf8");
+        return { status: "COMPLETED" as const, summary: "Did it.", validation: [], risks: [] };
+      }
+    };
+    const github = {
+      getIssue: async (issueNumber: number) => ({ number: issueNumber, title: "Fixture", body: "", state: "open" }),
+      comment: async () => {},
+      latestDecision: async () => null,
+      findOpenPullRequestForIssue: async () => null,
+      createPullRequest: async () => ({ number: 1, url: "https://example.test/pulls/1" })
+    };
+    await new WorkflowRunner(config, { github, harness: harness as never, stateStore: new StateStore(config.statePath) }).runIssue(1);
+
+    const blocked = (await new StateStore(config.statePath).load())!;
+    expect(blocked.state).toBe("BLOCKED");
+    expect(blocked.blockedReason).toContain("symlink");
+    await expect(
+      (async () => { try { await readFile(sentinel, "utf8"); return true; } catch { return false; } })()
+    ).resolves.toBe(false);
+  });
+
+  it("refuses a checkpoint commit after identity metadata changes", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const decoy = await createRepo(root, "decoy");
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
+    const before = (await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: decoy })).stdout.trim();
+    const config = {
+      repository: "example/repository",
+      repositoryPath,
+      statePath: join(root, "state", "run.json"),
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md",
+      baseBranch: "main",
+      maxReviewCycles: 2,
+      maxVerificationRemediations: 1,
+      validation: [],
+      preflight: { requiredEnv: [], commands: [] as string[] },
+      modelPolicy: {}
+    };
+    const adapters = countingAdapters();
+    const harness = {
+      ...adapters.harness,
+      implement: async (cwd: string) => {
+        await writeFile(join(cwd, "implementation.txt"), "implemented\n", "utf8");
+        // Retarget Git identity metadata without touching the root inode:
+        // a linked worktree ignores repo-local core.worktree, so overwrite
+        // the worktree's `.git` pointer at a decoy admin directory instead.
+        await writeFile(join(cwd, ".git"), `gitdir: ${join(decoy, ".git")}\n`, "utf8");
+        return { status: "COMPLETED" as const, summary: "Did it.", validation: [], risks: [] };
+      }
+    };
+    const github = {
+      getIssue: async (issueNumber: number) => ({ number: issueNumber, title: "Fixture", body: "", state: "open" }),
+      comment: async () => {},
+      latestDecision: async () => null,
+      findOpenPullRequestForIssue: async () => null,
+      createPullRequest: async () => ({ number: 1, url: "https://example.test/pulls/1" })
+    };
+    await new WorkflowRunner(config, { github, harness: harness as never, stateStore: new StateStore(config.statePath) }).runIssue(1);
+
+    const blocked = (await new StateStore(config.statePath).load())!;
+    expect(blocked.state).toBe("BLOCKED");
+    expect(blocked.blockedReason).toContain("identity check failed");
+    const after = (await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: decoy })).stdout.trim();
+    expect(after).toBe(before);
   });
 });

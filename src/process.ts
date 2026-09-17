@@ -12,7 +12,7 @@ export function truncateUtf8(value: string | Buffer, bytes: number, marker = OUT
   while (end > 0 && (input[end]! & 0xc0) === 0x80) end--;
   return input.subarray(0, end).toString("utf8") + marker;
 }
-interface ProcessOptions { cwd: string; stdio?: "inherit"; reject?: boolean; timeoutMs?: number; maxOutputBytes?: number }
+interface ProcessOptions { cwd: string; stdio?: "inherit"; reject?: boolean; timeoutMs?: number; maxOutputBytes?: number; env?: NodeJS.ProcessEnv }
 export interface ProcessResult { stdout: string; stderr: string; output: string; exitCode?: number; failure?: CommandFailure; truncated: boolean }
 function groupExists(pid: number): boolean {
   try { process.kill(-pid, 0); return true; }
@@ -45,7 +45,7 @@ export async function runProcess(file: string, args: string[], options: ProcessO
   async function execute(): Promise<ProcessResult> {
     const cap = options.maxOutputBytes ?? 100 * 1024 * 1024;
     if (!Number.isInteger(cap) || cap < MIN_OUTPUT_BYTES) throw new Error(`maxOutputBytes must be at least ${MIN_OUTPUT_BYTES}`);
-    const child = spawn(file, args, { cwd: options.cwd, detached: true, stdio: options.stdio ?? ["ignore", "pipe", "pipe"] });
+    const child = spawn(file, args, { cwd: options.cwd, detached: true, stdio: options.stdio ?? ["ignore", "pipe", "pipe"], ...(options.env ? { env: options.env } : {}) });
     let failure: CommandFailure | undefined;
     let exitCode: number | undefined;
     let total = 0;

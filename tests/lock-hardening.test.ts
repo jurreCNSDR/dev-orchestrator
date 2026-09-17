@@ -15,13 +15,16 @@ afterEach(async () => {
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "lock-hardening-"));
   roots.push(root);
-  // Runner fixtures must satisfy repository/record path boundaries: a Git
-  // worktree marker plus the configured record files. Lock-only tests ignore
-  // these files.
-  await mkdir(join(root, ".git"), { recursive: true });
-  await writeFile(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+  // Runner fixtures must satisfy repository/record path boundaries with a
+  // real Git repository (a bare `.git/HEAD` marker no longer validates).
+  // Lock-only tests ignore these files.
+  await execa("git", ["init", "-b", "main"], { cwd: root });
+  await execa("git", ["config", "user.email", "lock@example.test"], { cwd: root });
+  await execa("git", ["config", "user.name", "Lock Test"], { cwd: root });
   await writeFile(join(root, "BACKLOG.md"), "# Backlog\n");
   await writeFile(join(root, "CHANGELOG.md"), "# Changelog\n");
+  await execa("git", ["add", "-A"], { cwd: root });
+  await execa("git", ["commit", "-m", "fixture"], { cwd: root });
   return root;
 }
 function worker(root: string, mode = "run", behavior = "hold") {

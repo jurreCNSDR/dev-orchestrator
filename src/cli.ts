@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig } from "./config.js";
-import { formatResolvedPaths, normalizeConfigPaths, resolveRepositoryPaths } from "./paths.js";
+import { formatResolvedPaths, normalizeConfigPaths, resolveRepositoryPaths, resolvedPathMismatch } from "./paths.js";
 import { WorkflowRunner } from "./runner.js";
 import { StateStore } from "./state.js";
 import { parseRunArguments } from "./cli-args.js";
@@ -40,13 +40,21 @@ async function main(): Promise<void> {
       console.log(args.includes("--json") ? "null" : "No saved workflow run.");
       return;
     }
+    // Diagnostic only: warn about configuration drift without blocking
+    // output or touching state. Warnings go to stderr so --json stdout
+    // stays machine-readable. Diagnostics must never break status itself.
+    try {
+      await warnPathDrift(configPath, state.resolvedPaths);
+    } catch (error) {
+      console.error(`Path warning unavailable: ${error instanceof Error ? error.message : String(error)}.`);
+    }
     console.log(args.includes("--json") ? JSON.stringify(state, null, 2) : formatRunStatus(state));
     return;
   }
 
   if (command === "refine") {
     const config = await loadConfig(configPath);
-    console.log(`Resolved repository paths:\n${formatResolvedPaths(await normalizeConfigPaths(config))}`);
+    // Validation and the normalized summary are owned by refineIssue itself.
     await refineIssue(config, refineTarget!, {
       github: new GitHubClient(config.repository),
       harness: new CodexCliHarness()
@@ -107,6 +115,29 @@ Phone workflow:
 function valueAfter(args: string[], flag: string): string | undefined {
   const index = args.indexOf(flag);
   return index >= 0 ? args[index + 1] : undefined;
+}
+
+/**
+ * Read-only drift diagnostic for `status`: never blocks output and never
+ * mutates state. Warns when the current configuration no longer matches
+ * the saved run (resume would reject) or cannot be resolved at all.
+ */
+async function warnPathDrift(
+  configPath: string,
+  saved: { repositoryRoot: string; backlogRel: string; changelogRel: string } | undefined
+): Promise<void> {
+  if (!saved?.repositoryRoot || !saved.backlogRel || !saved.changelogRel) return;
+  let resolved;
+  try {
+    resolved = await resolveRepositoryPaths(await loadConfig(configPath));
+  } catch (error) {
+    console.error(`Path warning: configuration cannot be resolved (${error instanceof Error ? error.message : String(error)}). Resume will reject until it validates.`);
+    return;
+  }
+  const mismatch = resolvedPathMismatch(resolved, saved);
+  if (mismatch) {
+    console.error(`Path warning: configured repository paths no longer match the saved run: ${mismatch}. Restore the creation-time configuration before resume.`);
+  }
 }
 
 main().catch((error) => {

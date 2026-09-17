@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { insertChangelogEntry, markBacklogComplete, prepareFinalizationRecords, applyFinalizationRecords } from "../src/finalize.js";
+import { prepareFinalizationRecords, applyFinalizationRecords } from "../src/finalize.js";
+import type { WorktreeBinding } from "../src/paths.js";
 
 const dirs: string[] = [];
 
@@ -16,13 +17,34 @@ async function tempDir(): Promise<string> {
   return dir;
 }
 
+async function bindDir(dir: string): Promise<WorktreeBinding> {
+  const root = await realpath(dir);
+  const info = await lstat(root);
+  return { root, dev: info.dev, ino: info.ino };
+}
+
 describe("finalization", () => {
   it("marks only the requested open backlog row complete and is idempotent", async () => {
     const dir = await tempDir();
     await writeFile(join(dir, "BACKLOG.md"), "- [ ] #8 — First\n- [ ] #9 — Second\n", "utf8");
+    await writeFile(join(dir, "CHANGELOG.md"), "# Changelog\n\n## Unreleased\n", "utf8");
+    const input = {
+      repositoryPath: dir,
+      backlogPath: "BACKLOG.md",
+      changelogPath: "CHANGELOG.md",
+      worktreeBinding: await bindDir(dir),
+      repository: "owner/repo",
+      issueNumber: 8,
+      issueTitle: "First",
+      execution: { status: "COMPLETED" as const, summary: "Delivered the requested behavior.", validation: [], risks: [] },
+      verification: { passed: true, checks: [] },
+      reviewCycle: 0,
+      findings: [],
+      reviewsRequired: false
+    };
 
-    await markBacklogComplete(dir, "BACKLOG.md", 8);
-    await markBacklogComplete(dir, "BACKLOG.md", 8);
+    await applyFinalizationRecords(await prepareFinalizationRecords(input));
+    await applyFinalizationRecords(await prepareFinalizationRecords({ ...input, worktreeBinding: await bindDir(dir) }));
 
     expect(await readFile(join(dir, "BACKLOG.md"), "utf8")).toBe(
       "- [x] #8 — First\n- [ ] #9 — Second\n"
@@ -31,15 +53,17 @@ describe("finalization", () => {
 
   it("inserts a new changelog entry before earlier dated entries without duplicating it", async () => {
     const dir = await tempDir();
+    await writeFile(join(dir, "BACKLOG.md"), "# Backlog\n\n- [ ] #8 — New outcome\n", "utf8");
     await writeFile(
       join(dir, "CHANGELOG.md"),
       "# Changelog\n\n## Conventions\n\nKeep this short.\n\n## 2026-09-09 — Earlier\n\nOld.\n",
       "utf8"
     );
-
-    const entry = {
+    const input = {
       repositoryPath: dir,
+      backlogPath: "BACKLOG.md",
       changelogPath: "CHANGELOG.md",
+      worktreeBinding: await bindDir(dir),
       repository: "owner/repo",
       issueNumber: 8,
       issueTitle: "New outcome",
@@ -50,8 +74,8 @@ describe("finalization", () => {
       reviewsRequired: true
     };
 
-    await insertChangelogEntry(entry);
-    await insertChangelogEntry(entry);
+    await applyFinalizationRecords(await prepareFinalizationRecords(input));
+    await applyFinalizationRecords(await prepareFinalizationRecords({ ...input, worktreeBinding: await bindDir(dir) }));
 
     const result = await readFile(join(dir, "CHANGELOG.md"), "utf8");
     expect(result.indexOf("New outcome")).toBeLessThan(result.indexOf("Earlier"));
@@ -71,6 +95,7 @@ describe("finalization", () => {
       repositoryPath: dir,
       backlogPath: "BACKLOG.md",
       changelogPath: "CHANGELOG.md",
+      worktreeBinding: await bindDir(dir),
       repository: "owner/repo",
       issueNumber: 8,
       issueTitle: "First",
@@ -88,6 +113,7 @@ describe("finalization", () => {
       repositoryPath: dir,
       backlogPath: "BACKLOG.md",
       changelogPath: "CHANGELOG.md",
+      worktreeBinding: await bindDir(dir),
       repository: "owner/repo",
       issueNumber: 8,
       issueTitle: "First",
@@ -101,14 +127,14 @@ describe("finalization", () => {
     expect(await readFile(join(dir, "BACKLOG.md"), "utf8")).toContain("- [x] #8 — First");
   });
 
-  it("rejects an owner edit made after record preparation", async () => {
-    const dir = await tempDir();
+  it("rejects an owner edit made after record preparation", async () => {    const dir = await tempDir();
     await writeFile(join(dir, "BACKLOG.md"), "# Backlog\n\n- [ ] #8 — First\n", "utf8");
     await writeFile(join(dir, "CHANGELOG.md"), "# Changelog\n\n## Unreleased\n", "utf8");
     const records = await prepareFinalizationRecords({
       repositoryPath: dir,
       backlogPath: "BACKLOG.md",
       changelogPath: "CHANGELOG.md",
+      worktreeBinding: await bindDir(dir),
       repository: "owner/repo",
       issueNumber: 8,
       issueTitle: "First",
@@ -122,5 +148,40 @@ describe("finalization", () => {
 
     await expect(applyFinalizationRecords(records)).rejects.toThrow("refusing to overwrite");
     expect(await readFile(join(dir, "BACKLOG.md"), "utf8")).toContain("Owner edit");
+  });
+
+  it("rejects application after the worktree root is substituted", async () => {
+    const dir = await tempDir();
+    await writeFile(join(dir, "BACKLOG.md"), "# Backlog\n\n- [ ] #8 — First\n", "utf8");
+    await writeFile(join(dir, "CHANGELOG.md"), "# Changelog\n\n## Unreleased\n", "utf8");
+    const records = await prepareFinalizationRecords({
+      repositoryPath: dir,
+      backlogPath: "BACKLOG.md",
+      changelogPath: "CHANGELOG.md",
+      worktreeBinding: await bindDir(dir),
+      repository: "owner/repo",
+      issueNumber: 8,
+      issueTitle: "First",
+      execution: { status: "COMPLETED", summary: "Delivered the requested behavior.", validation: [], risks: [] },
+      verification: { passed: true, checks: [] },
+      reviewCycle: 0,
+      findings: [],
+      reviewsRequired: true
+    });
+    // Rename the validated tree away and replace it with a symlink to a
+    // lookalike tree: the established binding must fail, not be redefined.
+    const original = `${dir}-original`;
+    dirs.push(original);
+    const replacement = `${dir}-replacement`;
+    dirs.push(replacement);
+    await mkdir(replacement, { recursive: true });
+    await writeFile(join(replacement, "BACKLOG.md"), "# Backlog\n\n- [ ] #8 — First\n", "utf8");
+    await writeFile(join(replacement, "CHANGELOG.md"), "# Changelog\n\n## Unreleased\n", "utf8");
+    await rename(dir, original);
+    await symlink(replacement, dir);
+
+    await expect(applyFinalizationRecords(records)).rejects.toThrow(/directory identity changed|not a directory/);
+    expect(await readFile(join(replacement, "BACKLOG.md"), "utf8")).toBe("# Backlog\n\n- [ ] #8 — First\n");
+    expect(await readFile(join(replacement, "CHANGELOG.md"), "utf8")).toBe("# Changelog\n\n## Unreleased\n");
   });
 });

@@ -2,9 +2,22 @@ import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { runProcess as execa } from "./process.js";
 import { assertRunning } from "./execution-scope.js";
+import { executionGitEnv, worktreePinArgs } from "./git-env.js";
+
+type GitStdio = "inherit" | undefined;
+
+/**
+ * Run git with repository selection pinned to `cwd`: the scrubbed
+ * environment removes every override channel and `-c core.worktree`
+ * outranks retained configuration, so the invocation cannot silently
+ * target a different repository than the validated one.
+ */
+async function git(cwd: string, args: string[], options: { stdio?: GitStdio; reject?: boolean } = {}) {
+  return execa("git", [...worktreePinArgs(cwd), ...args], { cwd, env: executionGitEnv(), ...options });
+}
 
 export async function isRepositoryClean(repositoryPath: string): Promise<boolean> {
-  const { stdout } = await execa("git", ["status", "--porcelain"], { cwd: repositoryPath });
+  const { stdout } = await git(repositoryPath, ["status", "--porcelain"]);
   return !stdout.trim();
 }
 
@@ -21,61 +34,59 @@ export async function createIssueWorktree(input: {
   worktreePath: string;
 }): Promise<void> {
   await ensureCleanRepository(input.repositoryPath);
-  await execa("git", ["fetch", "origin", input.baseBranch], { cwd: input.repositoryPath, stdio: "inherit" });
+  await git(input.repositoryPath, ["fetch", "origin", input.baseBranch], { stdio: "inherit" });
   assertRunning();
   await mkdir(dirname(resolve(input.worktreePath)), { recursive: true });
-  await execa(
-    "git",
-    ["worktree", "add", "-b", input.branch, input.worktreePath, `origin/${input.baseBranch}`],
-    { cwd: input.repositoryPath, stdio: "inherit" }
-  );
+  await git(input.repositoryPath, ["worktree", "add", "-b", input.branch, input.worktreePath, `origin/${input.baseBranch}`], {
+    stdio: "inherit"
+  });
 }
 
 export async function diffAgainstBase(cwd: string, baseBranch: string): Promise<string> {
-  const { stdout } = await execa("git", ["diff", `origin/${baseBranch}`], { cwd });
+  const { stdout } = await git(cwd, ["diff", `origin/${baseBranch}`]);
   return stdout;
 }
 
 export async function diffBetween(cwd: string, fromRef: string, toRef = "HEAD"): Promise<string> {
-  const { stdout } = await execa("git", ["diff", fromRef, toRef], { cwd });
+  const { stdout } = await git(cwd, ["diff", fromRef, toRef]);
   return stdout;
 }
 
 export async function changedFilesBetween(cwd: string, fromRef: string, toRef = "HEAD"): Promise<string[]> {
-  const { stdout } = await execa("git", ["diff", "--name-only", fromRef, toRef], { cwd });
+  const { stdout } = await git(cwd, ["diff", "--name-only", fromRef, toRef]);
   return stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 }
 
 export async function headSha(cwd: string): Promise<string> {
-  const { stdout } = await execa("git", ["rev-parse", "HEAD"], { cwd });
+  const { stdout } = await git(cwd, ["rev-parse", "HEAD"]);
   return stdout.trim();
 }
 
 export async function parentSha(cwd: string, commit = "HEAD"): Promise<string | null> {
-  const { stdout } = await execa("git", ["rev-parse", `${commit}^`], { cwd, reject: false });
+  const { stdout } = await git(cwd, ["rev-parse", `${commit}^`], { reject: false });
   return stdout.trim() || null;
 }
 
 export async function workingTreeFiles(cwd: string): Promise<string[]> {
-  const { stdout } = await execa("git", ["status", "--porcelain", "--untracked-files=all"], { cwd });
+  const { stdout } = await git(cwd, ["status", "--porcelain", "--untracked-files=all"]);
   return stdout.split(/\r?\n/).map((line) => line.slice(3).trim()).filter(Boolean);
 }
 
 export async function fileAtCommit(cwd: string, commit: string, path: string): Promise<string> {
-  const { stdout } = await execa("git", ["show", `${commit}:${path}`], { cwd });
+  const { stdout } = await git(cwd, ["show", `${commit}:${path}`]);
   return stdout;
 }
 
 export async function commitAll(cwd: string, message: string): Promise<string> {
-  await execa("git", ["add", "-A"], { cwd, stdio: "inherit" });
-  const { stdout } = await execa("git", ["status", "--porcelain"], { cwd });
+  await git(cwd, ["add", "-A"], { stdio: "inherit" });
+  const { stdout } = await git(cwd, ["status", "--porcelain"]);
   if (!stdout.trim()) throw new Error("No changes to commit.");
-  await execa("git", ["commit", "-m", message], { cwd, stdio: "inherit" });
+  await git(cwd, ["commit", "-m", message], { stdio: "inherit" });
   return headSha(cwd);
 }
 
 export async function pushBranch(cwd: string, branch: string): Promise<void> {
-  await execa("git", ["push", "-u", "origin", branch], { cwd, stdio: "inherit" });
+  await git(cwd, ["push", "-u", "origin", branch], { stdio: "inherit" });
 }
 
 export interface GitOperations {

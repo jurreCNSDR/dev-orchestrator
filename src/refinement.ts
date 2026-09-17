@@ -4,6 +4,7 @@ import type { OrchestratorConfig } from "./config.js";
 import type { GitHubIssue, GitHubPort } from "./github.js";
 import type { CodingHarness } from "./harness.js";
 import { refinementPrompt } from "./prompts.js";
+import { formatResolvedPaths, normalizeConfigPaths } from "./paths.js";
 import { compileIssueExecutionPolicy, findWorkflowPolicyWeakenings } from "./workflow-requirements.js";
 import { resolveModelProfile } from "./model-policy.js";
 import { validateRefinementResult } from "./harness.js";
@@ -28,6 +29,10 @@ export async function refineIssue(
   dependencies: RefinementOptions & { github: GitHubPort; harness: CodingHarness }
 ): Promise<RefinementOutcome> {
   const write = dependencies.write ?? console.log;
+  // This service owns admission: every caller gets path validation and the
+  // normalized summary before any adapter runs, not just CLI callers.
+  const resolved = await normalizeConfigPaths(config);
+  write(`Resolved repository paths:\n${formatResolvedPaths(resolved)}`);
   const issue = await dependencies.github.getIssue(issueNumber);
   if (!dependencies.harness.refine) throw new Error("The configured harness does not support issue refinement.");
 

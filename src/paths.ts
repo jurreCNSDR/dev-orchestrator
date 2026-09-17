@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access, lstat, open, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readBoundedFile } from "./bounded-file.js";
+import { assertGitWorktreeIdentity } from "./git-identity.js";
 import type { OrchestratorConfig } from "./config.js";
 
 /** Size cap for tiny git reference files (`.git` pointers, commondir/gitdir). */
@@ -89,7 +90,11 @@ export async function resolveRepositoryPaths(input: RepositoryPathInput): Promis
 }
 
 async function resolveRepositoryRoot(configured: string, baseDir: string): Promise<string> {
-  const lexical = isAbsolute(configured) ? configured : resolve(baseDir, configured);
+  if (!configured) fail("Configured repository path is empty.");
+  // Strip trailing separators before the leaf inspection so `alias/` cannot
+  // resolve through a symlink that bare `alias` would be rejected for.
+  const trimmed = configured.length > 1 ? configured.replace(/\/+$/, "") : configured;
+  const lexical = isAbsolute(trimmed) ? trimmed : resolve(baseDir, trimmed);
   let info;
   try {
     info = await lstat(lexical);
@@ -105,6 +110,10 @@ async function resolveRepositoryRoot(configured: string, baseDir: string): Promi
     fail(`Configured repository path cannot be resolved (it may have been removed): ${lexical}`);
   }
   await assertWorktreeMarker(repositoryRoot);
+  // Filesystem markers are a pre-filter only: Git itself is the authority
+  // on effective top level, git/common dirs and registration, so forged
+  // metadata (commondir pointers, core.worktree) cannot redirect operations.
+  await assertGitWorktreeIdentity(repositoryRoot);
   return repositoryRoot;
 }
 
@@ -225,6 +234,11 @@ async function assertLinkedWorktreeShape(repositoryRoot: string, marker: string,
 
 async function resolveRecordPath(kind: string, configured: string, repositoryRoot: string): Promise<string> {
   if (!configured) fail(`Configured ${kind} path is empty.`);
+  // Raw traversal is rejected before normalization even when it would stay
+  // contained: the documented contract promises rejection, not tolerance.
+  if (configured.split("/").includes("..")) {
+    fail(`Configured ${kind} path contains path traversal (..) and is rejected by policy: ${configured}`);
+  }
   // resolve() keeps absolute record paths absolute and joins relative ones
   // beneath the repository root.
   const lexical = resolve(repositoryRoot, configured);
@@ -303,22 +317,42 @@ async function assertContainedAncestors(kind: string, configured: string, lexica
 }
 
 /**
- * Re-validate finalization record paths against the worktree root immediately
- * before they are read or written. The pre-run check cannot cover the harness
- * window: a swapped worktree or symlinked records directory between that
- * check and finalization would otherwise redirect record mutation outside
- * the worktree. Every violation fails closed.
+ * Re-validate finalization record paths against an established worktree
+ * binding immediately before they are read or written. The binding is
+ * captured from a validated worktree and never re-derived here: comparing
+ * the current directory identity (canonical destination plus device and
+ * inode) against it rejects rename-replace-substitution that re-resolving
+ * the path alone would bless as the new trusted root. The pre-run check
+ * cannot cover the harness window, so every violation fails closed.
  */
+export interface WorktreeBinding {
+  root: string;
+  dev: number;
+  ino: number;
+}
+
 export async function assertWorktreeRecordBounds(
-  worktreeRoot: string,
+  binding: WorktreeBinding,
   records: { backlogAbs: string; changelogAbs: string }
 ): Promise<void> {
+  let info;
+  try {
+    info = await lstat(binding.root);
+  } catch {
+    fail(`Finalization worktree cannot be inspected (it may have been removed): ${binding.root}`);
+  }
+  if (!info.isDirectory()) fail(`Finalization worktree is not a directory: ${binding.root}`);
+  if (info.dev !== binding.dev || info.ino !== binding.ino) {
+    fail(`Finalization worktree directory identity changed (expected device/inode no longer match): ${binding.root}`);
+  }
   let root: string;
   try {
-    if (!(await lstat(worktreeRoot)).isDirectory()) fail(`Finalization worktree is not an unlinked directory: ${worktreeRoot}`);
-    root = await realpath(worktreeRoot);
+    root = await realpath(binding.root);
   } catch {
-    fail(`Finalization worktree cannot be resolved (it may have been removed): ${worktreeRoot}`);
+    fail(`Finalization worktree cannot be resolved (it may have been removed): ${binding.root}`);
+  }
+  if (root !== binding.root) {
+    fail(`Finalization worktree canonical destination changed: ${binding.root}`);
   }
   for (const [kind, candidate] of [["backlog", records.backlogAbs], ["changelog", records.changelogAbs]] as const) {
     let link;

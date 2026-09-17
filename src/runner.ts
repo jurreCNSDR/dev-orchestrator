@@ -1,5 +1,5 @@
 import { access } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import { ExecutionScope, assertRunning, assertSupportedPlatform, guardOperations, interruptibleSleep as sleep, withinExecution, RunCancelledError } from "./execution-scope.js";
 import type { OrchestratorConfig } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
@@ -13,7 +13,8 @@ import {
   type GitOperations
 } from "./git.js";
 import { runVerification } from "./verify.js";
-import { InvalidRepositoryPathError, formatResolvedPaths, assertWorktreeRecordBounds, normalizeConfigPaths, resolvedPathMismatch, type ResolvedRepositoryPaths } from "./paths.js";
+import { InvalidRepositoryPathError, formatResolvedPaths, assertWorktreeRecordBounds, normalizeConfigPaths, resolvedPathMismatch, type ResolvedRepositoryPaths, type WorktreeBinding } from "./paths.js";
+import { assertIssueWorktree, expectedIssueWorktreePath, type ValidatedWorktree } from "./git-identity.js";
 import {
   implementPrompt,
   planPrompt,
@@ -143,15 +144,36 @@ export class WorkflowRunner {
   }
 
   /**
+   * Prove the run's worktree belongs to this run before harness, Git-mutation
+   * or SHA-acceptance use. Returns the validated binding, or null after
+   * recording a BLOCKED handoff (the caller then reloads the blocked state).
+   */
+  private async requireWorktree(state: RunState, issue: GitHubIssue): Promise<ValidatedWorktree | null> {
+    try {
+      return await assertIssueWorktree({
+        repoRoot: this.config.repositoryPath,
+        worktreePath: state.worktreePath!,
+        issueNumber: issue.number,
+        branch: state.branch
+      });
+    } catch (error) {
+      await this.block(state, issue, `Issue worktree identity check failed: ${errorMessage(error)}`);
+      return null;
+    }
+  }
+
+  /**
    * A configuration edit between run and resume must not silently redirect
    * the run at a different repository or record files. Compare the
    * re-resolved configuration against the paths persisted at creation,
-   * before any GitHub read, preflight, harness or Git use. Returns the state
-   * to continue with, or null after recording a BLOCKED handoff. Runs saved
-   * before path boundaries existed carry no record and always block: there
-   * is no trustworthy basis to adopt the current configuration for them.
+   * before any GitHub read, preflight, harness or Git use. Mismatches and
+   * pre-boundary states fail locally with an actionable error: the saved
+   * checkpoint is left byte-identical (so the original stage, pending
+   * decision and any existing blocker survive) and no GitHub mutation
+   * occurs. Restoring the creation-time configuration lets resume continue
+   * from the preserved checkpoint.
    */
-  private async checkResumePaths(state: RunState, resolved: ResolvedRepositoryPaths): Promise<RunState | null> {
+  private async checkResumePaths(state: RunState, resolved: ResolvedRepositoryPaths): Promise<void> {
     const saved = state.resolvedPaths;
     if (saved?.repositoryRoot && saved.backlogRel && saved.changelogRel) {
       const mismatch = resolvedPathMismatch(resolved, {
@@ -160,15 +182,13 @@ export class WorkflowRunner {
         changelogRel: saved.changelogRel
       });
       if (mismatch) {
-        await this.block(state, { number: state.issueNumber },
-          `Configured repository paths no longer match the saved run for #${state.issueNumber}: ${mismatch}. Restore the configuration paths the run was created with, then resume.`);
-        return null;
+        throw new InvalidRepositoryPathError(
+          `Configured repository paths no longer match the saved run for #${state.issueNumber}: ${mismatch}. Restore the configuration paths the run was created with, then resume. The saved ${state.state} checkpoint is unchanged.`);
       }
-      return state;
+      return;
     }
-    await this.block(state, { number: state.issueNumber },
-      `The saved run for #${state.issueNumber} predates repository path-boundary enforcement and carries no validated record to compare against. Restore the configuration repository and record paths the run was created with in a fresh run, or move the saved state aside and start over.`);
-    return null;
+    throw new InvalidRepositoryPathError(
+      `The saved run for #${state.issueNumber} predates repository path-boundary enforcement and carries no validated record to compare against. Inspect the saved state and start a fresh run with the intended configuration. The saved checkpoint is unchanged.`);
   }
 
   async resume(options: RunnerOptions = {}): Promise<void> {
@@ -181,9 +201,7 @@ export class WorkflowRunner {
     let state = await this.stateStore.load();
     if (!state) throw new Error("No saved workflow run exists.");
     if (isFinished(state.state)) throw new Error(`Run #${state.issueNumber} is already ${state.state}.`);
-    const continued = await this.checkResumePaths(state, resolved);
-    if (!continued) return;
-    state = continued;
+    await this.checkResumePaths(state, resolved);
 
     const issue = await this.github.getIssue(state.issueNumber);
     const merged = mergePolicyFloor(state.policy, compileIssueExecutionPolicy(issue.body, this.config));
@@ -212,6 +230,10 @@ export class WorkflowRunner {
           await this.block(state, issue, `${state.blockedReason}\nThe ambiguous implementation worktree is unavailable; owner inspection or cleanup is required before retrying.`);
           return;
         }
+        // Identity, not just existence: a replacement tree must not inherit
+        // the ambiguous-write recovery.
+        const recovered = await this.requireWorktree(state, issue);
+        if (!recovered) return;
         if (!(await this.git.isRepositoryClean(state.worktreePath))) {
           await this.block(state, issue, `${state.blockedReason}\nThe implementation worktree is still dirty. Clean it or explicitly resolve the partial changes before retrying.`);
           return;
@@ -307,11 +329,7 @@ export class WorkflowRunner {
   }
 
   private async ensureWorktree(state: RunState, issue: GitHubIssue): Promise<RunState> {
-    const worktreePath = state.worktreePath ?? join(
-      dirname(this.config.repositoryPath),
-      ".dev-orchestrator-worktrees",
-      `${basename(this.config.repositoryPath)}-issue-${issue.number}`
-    );
+    const worktreePath = state.worktreePath ?? expectedIssueWorktreePath(this.config.repositoryPath, issue.number);
 
     if (!state.worktreePath) {
       state = { ...state, worktreePath, updatedAt: new Date().toISOString() };
@@ -333,6 +351,13 @@ export class WorkflowRunner {
       } catch (error) {
         return this.block(state, issue, `Could not create isolated worktree: ${errorMessage(error)}`);
       }
+    }
+
+    // Validate pre-existing and freshly created worktrees alike before any
+    // harness, Git-mutation or SHA-acceptance use.
+    const validated = await this.requireWorktree(state, issue);
+    if (!validated) {
+      return (await this.stateStore.load()) ?? state;
     }
 
     if (!state.baseSha) {
@@ -418,6 +443,10 @@ export class WorkflowRunner {
     }
 
     if (!state.implementationSha) {
+      // The harness window since ensureWorktree allows metadata retargeting:
+      // re-prove identity (including the common-dir relationship) before the
+      // orchestrator commits and accepts SHA evidence.
+      if (!(await this.requireWorktree(state, issue))) return null;
       const sha = await this.git.commitAll(cwd, `Implement #${issue.number}: ${issue.title}`);
       state = {
         ...state,
@@ -472,6 +501,7 @@ export class WorkflowRunner {
       return null;
     }
 
+    if (!(await this.requireWorktree(state, issue))) return null;
     const sha = await this.git.commitAll(cwd, `Address #${issue.number} review and verification findings`);
     state = {
       ...state,
@@ -667,6 +697,17 @@ export class WorkflowRunner {
 
   private async finalizeChecked(state: RunState, issue: GitHubIssue): Promise<void> {
     const cwd = state.worktreePath!;
+    // Prove worktree identity first: the binding below derives from this
+    // validation (never from a re-resolved path), and it precedes the
+    // potentially write-capable final verification. Re-established fresh on
+    // every resume, so a replacement can never become the trusted root.
+    const validated = await this.requireWorktree(state, issue);
+    if (!validated) return;
+    const binding: WorktreeBinding = { root: validated.canonicalWorktree, dev: validated.dev, ino: validated.ino };
+    const checkRecords = (backlogAbs: string, changelogAbs: string) =>
+      assertWorktreeRecordBounds(binding, { backlogAbs, changelogAbs });
+    const checkConfiguredRecords = () =>
+      checkRecords(join(cwd, this.config.backlogPath), join(cwd, this.config.changelogPath));
     let verification = state.verification;
     if (!state.finalSha) {
       state = await this.stateStore.transition(state, "FINAL_VERIFY");
@@ -680,13 +721,9 @@ export class WorkflowRunner {
 
       state = await this.stateStore.transition(state, "FINALIZING");
       // The pre-run boundary check cannot cover the harness window: re-prove
-      // both records are contained, unlinked and openable inside this
-      // worktree before reading or writing them.
+      // both records against the established binding before reading them.
       try {
-        await assertWorktreeRecordBounds(cwd, {
-          backlogAbs: join(cwd, this.config.backlogPath),
-          changelogAbs: join(cwd, this.config.changelogPath)
-        });
+        await checkConfiguredRecords();
       } catch (error) {
         await this.block(state, issue, `Finalization record boundary check failed: ${errorMessage(error)}`);
         return;
@@ -707,6 +744,7 @@ export class WorkflowRunner {
           repositoryPath: cwd,
           backlogPath: this.config.backlogPath,
           changelogPath: this.config.changelogPath,
+          worktreeBinding: binding,
           repository: this.config.repository,
           issueNumber: issue.number,
           issueTitle: issue.title,
@@ -719,12 +757,9 @@ export class WorkflowRunner {
           historyDate: state.createdAt.slice(0, 10)
         });
         // Narrow the swap window to the minimum: re-prove the exact record
-        // files `prepare` produced before the atomic apply writes them.
+        // files `prepare` produced, against the same binding, before apply.
         try {
-          await assertWorktreeRecordBounds(cwd, {
-            backlogAbs: records.backlogPath,
-            changelogAbs: records.changelogPath
-          });
+          await checkRecords(records.backlogPath, records.changelogPath);
         } catch (error) {
           await this.block(state, issue, `Finalization record boundary check failed before applying records: ${errorMessage(error)}`);
           return;
@@ -736,6 +771,12 @@ export class WorkflowRunner {
           await this.block(state, issue, `Finalization record boundary check failed: ${errorMessage(error)}`);
           return;
         }
+        try {
+          await checkRecords(records.backlogPath, records.changelogPath);
+        } catch (error) {
+          await this.block(state, issue, `Finalization record boundary check failed before committing: ${errorMessage(error)}`);
+          return;
+        }
         finalSha = await this.git.isRepositoryClean(cwd) ? currentSha : await this.git.commitAll(cwd, `Finalize #${issue.number}: ${issue.title}`);
       } else {
         const parent = await this.git.parentSha(cwd, "HEAD");
@@ -745,12 +786,21 @@ export class WorkflowRunner {
           await this.block(state, issue, `Cannot reconcile finalization safely: expected one clean commit from reviewed SHA ${state.reviewedSha} changing only ${[...allowed].join(" and ")}; found parent ${parent ?? "none"}, files ${files.join(", ") || "none"}.`);
           return;
         }
+        // Reconciliation reads cross the same swap window: prove the binding
+        // before trusting their contents.
+        try {
+          await checkConfiguredRecords();
+        } catch (error) {
+          await this.block(state, issue, `Finalization record boundary check failed before reconciling records: ${errorMessage(error)}`);
+          return;
+        }
         let recoveredRecords;
         try {
           recoveredRecords = await prepareFinalizationRecords({
             repositoryPath: cwd,
             backlogPath: this.config.backlogPath,
             changelogPath: this.config.changelogPath,
+            worktreeBinding: binding,
             repository: this.config.repository,
             issueNumber: issue.number,
             issueTitle: issue.title,
@@ -792,6 +842,13 @@ export class WorkflowRunner {
 
     if (!verification) {
       await this.block(state, issue, "Finalization has no persisted verification evidence.");
+      return;
+    }
+    // Publication acts on this tree: prove the binding once more before push.
+    try {
+      await checkConfiguredRecords();
+    } catch (error) {
+      await this.block(state, issue, `Finalization record boundary check failed before publication: ${errorMessage(error)}`);
       return;
     }
     await this.git.pushBranch(cwd, state.branch);

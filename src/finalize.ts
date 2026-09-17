@@ -1,30 +1,21 @@
-import { mkdtemp, readFile, rename, rm, writeFile, open } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { assertWorktreeRecordBounds } from "./paths.js";
+import { assertWorktreeRecordBounds, type WorktreeBinding } from "./paths.js";
 import { assertPublicHistoryClean } from "./public-history.js";
 import { assertRunning } from "./execution-scope.js";
 import type { ExecutionResult, ReviewFinding, WorkflowRequirements } from "./types.js";
 import type { VerificationResult } from "./verify.js";
 
-export async function markBacklogComplete(
-  repositoryPath: string,
-  backlogPath: string,
-  issueNumber: number
-): Promise<void> {
-  const path = resolve(repositoryPath, backlogPath);
-  const markdown = await readFile(path, "utf8");
-  const completed = new RegExp(`^\\s*- \\[x\\]\\s+#${issueNumber}\\s+—\\s+.+$`, "mi");
-  if (completed.test(markdown)) return;
-
-  const pattern = new RegExp(`(^\\s*- \\[) (\\]\\s+#${issueNumber}\\s+—\\s+.+$)`, "m");
-  if (!pattern.test(markdown)) throw new Error(`Backlog row for #${issueNumber} not found.`);
-  await writeFile(path, markdown.replace(pattern, "$1x$2"), "utf8");
-}
-
 export interface FinalizationRecordInput {
   repositoryPath: string;
   backlogPath: string;
   changelogPath: string;
+  /**
+   * Worktree binding established from validated worktree identity. It is
+   * required (never re-derived here) so preparation and application cannot
+   * silently bless a substituted tree.
+   */
+  worktreeBinding: WorktreeBinding;
   repository: string;
   issueNumber: number;
   issueTitle: string;
@@ -41,6 +32,7 @@ export interface FinalizationRecordInput {
 
 export async function prepareFinalizationRecords(input: FinalizationRecordInput): Promise<{
   repositoryRoot: string;
+  worktreeBinding: WorktreeBinding;
   sourceBacklog: string;
   sourceChangelog: string;
   backlogPath: string;
@@ -50,7 +42,7 @@ export async function prepareFinalizationRecords(input: FinalizationRecordInput)
 }> {
   const backlogPath = resolve(input.repositoryPath, input.backlogPath);
   const changelogPath = resolve(input.repositoryPath, input.changelogPath);
-  await assertWorktreeRecordBounds(input.repositoryPath, { backlogAbs: backlogPath, changelogAbs: changelogPath });
+  await assertWorktreeRecordBounds(input.worktreeBinding, { backlogAbs: backlogPath, changelogAbs: changelogPath });
   const [currentBacklog, currentChangelog] = await Promise.all([readFile(backlogPath, "utf8"), readFile(changelogPath, "utf8")]);
   const backlog = input.sourceBacklog ?? currentBacklog;
   const changelog = input.sourceChangelog ?? currentChangelog;
@@ -94,11 +86,11 @@ export async function prepareFinalizationRecords(input: FinalizationRecordInput)
     }
   })]);
 
-  return { repositoryRoot: input.repositoryPath, sourceBacklog: backlog, sourceChangelog: changelog, backlogPath, backlog: backlogResult, changelogPath, changelog: changelogResult };
+  return { repositoryRoot: input.repositoryPath, worktreeBinding: input.worktreeBinding, sourceBacklog: backlog, sourceChangelog: changelog, backlogPath, backlog: backlogResult, changelogPath, changelog: changelogResult };
 }
 
 export async function applyFinalizationRecords(records: Awaited<ReturnType<typeof prepareFinalizationRecords>>): Promise<void> {
-  const guard = () => assertWorktreeRecordBounds(records.repositoryRoot, { backlogAbs: records.backlogPath, changelogAbs: records.changelogPath });
+  const guard = () => assertWorktreeRecordBounds(records.worktreeBinding, { backlogAbs: records.backlogPath, changelogAbs: records.changelogPath });
   await guard();
   const current = await Promise.all([readFile(records.backlogPath, "utf8"), readFile(records.changelogPath, "utf8")]);
   if (![records.sourceBacklog, records.backlog].includes(current[0])) throw new Error("Backlog changed during finalization preparation; refusing to overwrite an external edit.");
@@ -110,6 +102,7 @@ export async function applyFinalizationRecords(records: Awaited<ReturnType<typeo
 }
 
 export async function validateFinalizationRecords(records: Awaited<ReturnType<typeof prepareFinalizationRecords>>): Promise<void> {
+  await assertWorktreeRecordBounds(records.worktreeBinding, { backlogAbs: records.backlogPath, changelogAbs: records.changelogPath });
   const [backlog, changelog] = await Promise.all([readFile(records.backlogPath, "utf8"), readFile(records.changelogPath, "utf8")]);
   if (backlog !== records.backlog || changelog !== records.changelog) {
     throw new Error("Finalization commit does not contain the expected generated backlog and changelog contents.");
@@ -144,32 +137,7 @@ async function replaceRecordsAtomically(records: Array<{ path: string; source: s
   }
 }
 
-export async function insertChangelogEntry(input: {
-  repositoryPath: string;
-  changelogPath: string;
-  repository: string;
-  issueNumber: number;
-  issueTitle: string;
-  execution: ExecutionResult;
-  verification: VerificationResult;
-  reviewCycle: number;
-  findings: ReviewFinding[];
-  reviewsRequired: boolean;
-}): Promise<void> {
-  const path = resolve(input.repositoryPath, input.changelogPath);
-  const markdown = await readFile(path, "utf8");
-  const issueUrl = `https://github.com/${input.repository}/issues/${input.issueNumber}`;
-  if (markdown.includes(issueUrl)) return;
-  const entry = buildChangelogEntry(input);
-  assertPublicHistoryClean([entry]);
-  const firstDatedHeading = markdown.search(/^## \d{4}-\d{2}-\d{2} — /m);
-  const result = firstDatedHeading < 0
-    ? `${markdown.trimEnd()}\n\n${entry}`
-    : `${markdown.slice(0, firstDatedHeading)}${entry}\n${markdown.slice(firstDatedHeading)}`;
-  await writeFile(path, result, "utf8");
-}
-
-function buildChangelogEntry(input: Omit<FinalizationRecordInput, "backlogPath" | "changelogPath">): string {
+function buildChangelogEntry(input: Omit<FinalizationRecordInput, "backlogPath" | "changelogPath" | "worktreeBinding">): string {
   const issueUrl = `https://github.com/${input.repository}/issues/${input.issueNumber}`;
   const verified = input.verification.checks.filter((check) => check.passed).map((check) => `\`${check.command}\``).join(", ");
   const followUps = input.findings.filter((finding) => finding.severity === "FOLLOW_UP" && finding.material);

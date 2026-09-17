@@ -533,19 +533,24 @@ A blocked handoff should explain:
 - Destructive Git operations are not part of normal workflow.
 - Repository/record path boundaries are enforced before preflight: the
   configured repository must be an existing Git worktree top level (not a
-  symlink), backlog/changelog paths must resolve beneath that root, absolute
-  escapes and `..` traversal are rejected, symlinked record targets are
-  rejected, and canonical containment is re-checked after symlink resolution.
-  A `.git` file must identify an admin directory directly beneath its canonical
-  common directory's `worktrees/`, with a regular HEAD and a `gitdir` back-pointer
-  to that file. Reference reads are no-follow and capped at 4096 bytes.
-  Record files must be readable. Finalization checks containment again before
-  preparation, application, temporary-file creation and replacement; these checks
-  do not provide a filesystem sandbox against concurrent hostile swaps. Resume compares
+  symlink; trailing separators are stripped before leaf inspection),
+  backlog/changelog paths must resolve beneath that root, absolute escapes
+  and raw `..` segments are rejected before normalization, symlinked record
+  targets are rejected, and canonical containment is re-checked after symlink
+  resolution. A `.git` file must identify an admin directory directly beneath
+  its canonical common directory's `worktrees/`, with a regular HEAD and a
+  `gitdir` back-pointer to that file. Reference reads are no-follow and capped
+  at 4096 bytes. Record files must be readable. Git itself confirms effective
+  identity (top level, git/common dirs, worktree registration) in a locked
+  environment; all orchestrator Git execution runs scrubbed with the worktree
+  pinned, so validated identity and execution cannot disagree. Resume compares
   the re-resolved configuration against the paths persisted at creation and
-  blocks on mismatch; runs without persisted resolved paths always block and
-  require owner inspection and a fresh run. The normalized repository,
-  worktree and record paths are printed before any write-capable execution.
+  rejects locally with the checkpoint byte-identical on mismatch; runs without
+  persisted resolved paths always reject and require a fresh run. Finalization
+  binds the validated worktree (canonical root plus device/inode) before
+  write-capable verification and re-proves it at every record read, commit and
+  publication step. The normalized repository, worktree and record paths are
+  printed before any write-capable execution.
 - Dev Orchestrator self-modification or authority expansion always requires explicit owner approval.
 
 ---

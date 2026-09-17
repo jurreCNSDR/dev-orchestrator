@@ -60,6 +60,13 @@ export type OrchestratorConfig = Omit<z.infer<typeof ConfigSchema>, "statePath" 
   commandLimits?: { timeoutMs: number; maxOutputBytes: number };
 };
 
+/**
+ * Load and schema-validate configuration only. This deliberately performs no
+ * repository/record path validation: operational entry points (`run`,
+ * `resume`, `refineIssue`) normalize via `normalizeConfigPaths` before any
+ * adapter runs, while read-only diagnostics (`status`) stay available with
+ * an otherwise-invalid target configuration.
+ */
 export async function loadConfig(path = "workflow.yml"): Promise<OrchestratorConfig> {
   const raw = await readFile(resolve(path), "utf8");
   const parsed = YAML.parse(raw);

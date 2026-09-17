@@ -1,18 +1,26 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFile, writeFile } from "node:fs/promises";
 
-vi.mock("../src/process.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../src/process.js")>(),
-  runProcess: vi.fn(async (_command: string, args: string[]) => {
-    const outputPath = args[args.indexOf("--output-last-message") + 1]!;
-    await writeFile(outputPath, JSON.stringify({
-      status: "READY",
-      proposedBody: body,
-      questions: [],
-      evidence: ["Read AGENTS.md"]
-    }), "utf8");
-  })
-}));
+vi.mock("../src/process.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../src/process.js")>();
+  return {
+    ...original,
+    runProcess: vi.fn(async (...runArgs: Parameters<typeof original.runProcess>) => {
+      const [command, args, options] = runArgs;
+      // Git identity discovery must run for real; only the harness invocation
+      // is stubbed out.
+      if (command === "git") return original.runProcess(command, args, options);
+      const outputPath = args[args.indexOf("--output-last-message") + 1];
+      if (!outputPath) throw new Error("refinement mock cannot determine harness output path");
+      await writeFile(outputPath, JSON.stringify({
+        status: "READY",
+        proposedBody: body,
+        questions: [],
+        evidence: ["Read AGENTS.md"]
+      }), "utf8");
+    })
+  };
+});
 import { refineIssue } from "../src/refinement.js";
 import { validateRefinementResult } from "../src/harness.js";
 import type { GitHubIssue, GitHubPort } from "../src/github.js";
@@ -229,5 +237,33 @@ describe("issue refinement", () => {
       expect.objectContaining({ cwd: "/tmp/target" })
     );
     expect(result.status).toBe("READY");
+  });
+
+  it("rejects invalid repository paths before any adapter runs", async () => {
+    let fetched = 0;
+    const github = new FakeGitHub();
+    const getIssue = github.getIssue.bind(github);
+    github.getIssue = async () => {
+      fetched += 1;
+      return getIssue();
+    };
+    await expect(refineIssue({ ...config, repositoryPath: "no-such-repository" }, 42, {
+      github,
+      harness: new FakeHarness({ status: "READY", proposedBody: body, questions: [], evidence: [] }),
+      write: () => undefined
+    })).rejects.toThrow(/does not exist/);
+    expect(fetched).toBe(0);
+  });
+
+  it("prints the normalized path summary for direct callers", async () => {
+    const lines: string[] = [];
+    const github = new FakeGitHub();
+    await refineIssue(config, 42, {
+      github,
+      harness: new FakeHarness({ status: "READY", proposedBody: body, questions: [], evidence: [] }),
+      confirm: async () => false,
+      write: (line: string) => { lines.push(line); }
+    });
+    expect(lines.some((line) => line.includes("Resolved repository paths:"))).toBe(true);
   });
 });
