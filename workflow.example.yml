@@ -52,6 +52,16 @@ commandLimits:
   timeoutMs: 120000
   maxOutputBytes: 262144
 
+# Bounded GitHub API usage: lookups fetch at most maxPages pages of perPage
+# items (early exit on match), pass `since` to narrow decision polls, and
+# retry rate-limit/server/network failures at most maxRetries times with
+# exponential backoff from baseDelayMs. Truncation blocks instead of guessing.
+githubLimits:
+  perPage: 100
+  maxPages: 3
+  maxRetries: 3
+  baseDelayMs: 1000
+
 # Workflow code routes to budget classes, not providers. These are conservative
 # current Codex bindings: GPT-5.3-Codex varies reasoning spend for economy through
 # coding, while GPT-5.6 Sol is reserved for premium/critical judgement. An

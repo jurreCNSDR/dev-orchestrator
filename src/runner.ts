@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { ExecutionScope, assertRunning, assertSupportedPlatform, guardOperations, interruptibleSleep as sleep, withinExecution, RunCancelledError } from "./execution-scope.js";
 import type { OrchestratorConfig } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
-import { GitHubClient, type GitHubIssue, type GitHubPort } from "./github.js";
+import { GitHubClient, GitHubTruncatedError, DEFAULT_GITHUB_LIMITS, type GitHubIssue, type GitHubPort } from "./github.js";
 import { CodexCliHarness, type CodingHarness } from "./harness.js";
 import { StateStore } from "./state.js";
 import {
@@ -74,7 +74,7 @@ export class WorkflowRunner {
       applyRecords?: typeof applyFinalizationRecords;
     }
   ) {
-    this.github = guardOperations(dependencies?.github ?? new GitHubClient(config.repository));
+    this.github = guardOperations(dependencies?.github ?? new GitHubClient(config.repository, process.env.GITHUB_TOKEN, config.githubLimits));
     this.harness = guardOperations(dependencies?.harness ?? new CodexCliHarness());
     this.stateStore = guardOperations(dependencies?.stateStore ?? new StateStore(config.statePath));
     this.git = guardOperations({ ...productionGitOperations, ...dependencies?.git });
@@ -121,6 +121,7 @@ export class WorkflowRunner {
     const issue = await this.github.getIssue(issueNumber);
     const policy = compileIssueExecutionPolicy(issue.body, this.config);
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(policy)}`);
+    console.log(`GitHub API bounds: ${formatGitHubLimits(this.config.githubLimits)}`);
     const now = new Date().toISOString();
     let state: RunState = {
       schemaVersion: 1,
@@ -241,6 +242,7 @@ export class WorkflowRunner {
       updatedAt: new Date().toISOString()
     };
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(state.policy)}`);
+    console.log(`GitHub API bounds: ${formatGitHubLimits(this.config.githubLimits)}`);
     await this.stateStore.save(state);
     console.log(`Recovered workflow status:\n${formatRunStatus(state)}`);
 
@@ -269,7 +271,14 @@ export class WorkflowRunner {
     }
 
     if (state.state === "WAITING_FOR_OWNER") {
-      const answer = await this.github.latestDecision(issue.number, state.updatedAt);
+      let answer: string | null;
+      try {
+        answer = await this.github.latestDecision(issue.number, state.updatedAt);
+      } catch (error) {
+        if (!(error instanceof GitHubTruncatedError)) throw error;
+        await this.block(state, issue, `Owner-decision lookup hit the bounded GitHub window and stopped instead of guessing: ${error.message} Resume retries with a narrower window, or raise githubLimits.maxPages.`);
+        return;
+      }
       if (!answer) {
         if (!options.watch) throw new Error("No owner `/decision ...` reply found on the issue yet.");
         const waited = await this.waitForDecision(state, options.pollSeconds ?? 30);
@@ -930,7 +939,14 @@ export class WorkflowRunner {
     }
     await this.git.pushBranch(pin, state.branch);
     const findings = currentFindings(state, state.reviewedSha!);
-    const existingPr = await this.github.findOpenPullRequestForIssue(issue.number);
+    let existingPr: { number: number; url: string } | null;
+    try {
+      existingPr = await this.github.findOpenPullRequestForIssue(issue.number);
+    } catch (error) {
+      if (!(error instanceof GitHubTruncatedError)) throw error;
+      await this.block(state, issue, `PR reconciliation hit the bounded GitHub window and stopped instead of guessing: ${error.message}`);
+      return;
+    }
     const pr = existingPr ?? await this.github.createPullRequest({
       title: issue.title,
       head: state.branch,
@@ -993,9 +1009,21 @@ export class WorkflowRunner {
 
   private async waitForDecision(state: RunState, pollSeconds: number): Promise<string> {
     console.log(`Waiting for repository-owner /decision reply on issue #${state.issueNumber}...`);
+    // Advance the `since` cursor after every empty poll so each request
+    // fetches only new comments instead of re-scanning full history.
+    let cursor = state.updatedAt;
     while (true) {
-      const decision = await this.github.latestDecision(state.issueNumber, state.updatedAt);
+      let decision: string | null;
+      try {
+        decision = await this.github.latestDecision(state.issueNumber, cursor);
+      } catch (error) {
+        if (!(error instanceof GitHubTruncatedError)) throw error;
+        const reason = `Owner-decision lookup hit the bounded GitHub window and stopped instead of guessing: ${error.message}`;
+        await this.block(state, { number: state.issueNumber }, reason);
+        throw new Error(`${reason} The run is BLOCKED; resume retries with a narrower window.`);
+      }
       if (decision) return decision;
+      cursor = new Date().toISOString();
       await sleep(pollSeconds * 1000);
     }
   }
@@ -1049,6 +1077,11 @@ export class WorkflowRunner {
 }
 
 const defaultCommandLimits = { timeoutMs: 120_000, maxOutputBytes: 256 * 1024 };
+
+function formatGitHubLimits(limits?: { perPage: number; maxPages: number; maxRetries: number; baseDelayMs: number }): string {
+  const resolved = { ...DEFAULT_GITHUB_LIMITS, ...limits };
+  return `${resolved.maxPages} pages x ${resolved.perPage} items, ${resolved.maxRetries} retries`;
+}
 
 function branchName(issueNumber: number, title: string): string {
   const slug = title
