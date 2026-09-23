@@ -8,8 +8,9 @@ type GitStdio = "inherit" | undefined;
 
 /**
  * Run git with repository selection pinned to `cwd`: the scrubbed
- * environment removes every override channel and `-c core.worktree`
- * outranks retained configuration, so the invocation cannot silently
+ * environment removes repository-selection override channels and the
+ * explicit `--work-tree` option selects the validated worktree even when
+ * retained configuration conflicts, so the invocation cannot silently
  * target a different repository than the validated one.
  */
 async function git(cwd: string, args: string[], options: { stdio?: GitStdio; reject?: boolean } = {}) {

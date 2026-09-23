@@ -1010,6 +1010,57 @@ describe("git worktree identity", () => {
     expect(log).toContain("hostile env commit");
   });
 
+  it("reads and commits through the production adapter despite a conflicting local core.worktree", async () => {
+    // Admission still rejects a repository whose on-disk identity resolves
+    // elsewhere (see "rejects a repository whose core.worktree points
+    // elsewhere" above). This test covers the execution adapter instead: a
+    // conflicting local `core.worktree` planted in-window after validation
+    // must not redirect production reads or writes. `-c core.worktree`
+    // does not pin worktree selection; the explicit `--work-tree` option does.
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const victim = await createRepo(root, "victim");
+    await git(repositoryPath, ["config", "core.worktree", victim]);
+    const victimHead = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: victim })).stdout.trim();
+    const victimCount = (await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: victim })).stdout.trim();
+    // Read path observes the validated repository, not the dirty victim.
+    await writeFile(join(victim, "dirty.txt"), "victim\n", "utf8");
+    expect(await isRepositoryClean(repositoryPath)).toBe(true);
+    expect(await isRepositoryClean(victim)).toBe(false);
+    // Write path: the intended change commits to the validated repository.
+    await writeFile(join(repositoryPath, "pinned.txt"), "pinned\n", "utf8");
+    await commitAll(repositoryPath, "pinned commit under conflicting core.worktree");
+    const log = (await execFileAsync("git", ["log", "--oneline", "-1"], { cwd: repositoryPath })).stdout;
+    expect(log).toContain("pinned commit under conflicting core.worktree");
+    // Victim untouched: same HEAD, same commit count, dirty file still only
+    // untracked (no staged or committed victim change).
+    expect((await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: victim })).stdout.trim()).toBe(victimHead);
+    expect((await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: victim })).stdout.trim()).toBe(victimCount);
+    expect((await execFileAsync("git", ["status", "--porcelain"], { cwd: victim })).stdout).toBe("?? dirty.txt\n");
+  });
+
+  it("observes a linked worktree through the production pin despite a conflicting local core.worktree", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const victim = await createRepo(root, "victim");
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
+    const worktreePath = join(root, "worktrees", "wt-linked");
+    await createIssueWorktree({ repositoryPath, baseBranch: "main", branch: "issue/1-linked", worktreePath });
+    // Plant the conflict in the shared local configuration in-window.
+    await git(repositoryPath, ["config", "core.worktree", victim]);
+    const victimHead = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: victim })).stdout.trim();
+    await writeFile(join(worktreePath, "linked.txt"), "linked\n", "utf8");
+    expect(await isRepositoryClean(worktreePath)).toBe(false);
+    await commitAll(worktreePath, "linked worktree pinned commit");
+    const log = (await execFileAsync("git", ["log", "--oneline", "-1"], { cwd: worktreePath })).stdout;
+    expect(log).toContain("linked worktree pinned commit");
+    expect((await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: victim })).stdout.trim()).toBe(victimHead);
+    expect(await isRepositoryClean(victim)).toBe(true);
+  });
+
   it("blocks a pre-created worktree symlink before any harness write", async () => {
     const root = await temporaryRoot();
     const repositoryPath = await createRepo(root);

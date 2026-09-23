@@ -541,9 +541,16 @@ A blocked handoff should explain:
   its canonical common directory's `worktrees/`, with a regular HEAD and a
   `gitdir` back-pointer to that file. Reference reads are no-follow and capped
   at 4096 bytes. Record files must be readable. Git itself confirms effective
-  identity (top level, git/common dirs, worktree registration) in a locked
-  environment; all orchestrator Git execution runs scrubbed with the worktree
-  pinned, so validated identity and execution cannot disagree. Resume compares
+   identity (top level, git/common dirs, worktree registration) in a locked
+   environment; orchestrator Git execution runs with repository-selection
+   variables scrubbed and the validated worktree selected explicitly via
+   `--work-tree`, so validated identity and execution cannot disagree.
+   Harness and configured preflight/verification commands run with the same
+   scrubbed environment, but their descendant Git invocations do not
+   automatically inherit the orchestrator's worktree selection, and retained
+   non-scrubbed configuration (such as system/global Git config) can still
+   affect them. Scrubbing removes repository-selection overrides only; it is
+   not a filesystem sandbox. Resume compares
   the re-resolved configuration against the paths persisted at creation and
   rejects locally with the checkpoint byte-identical on mismatch; runs without
   persisted resolved paths always reject and require a fresh run. Finalization

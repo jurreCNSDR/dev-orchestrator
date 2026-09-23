@@ -6,8 +6,9 @@
  * identity and transport configuration (user.name/email, credential helpers)
  * but can never allow repository selection to deviate from the validated
  * root. Scrubbed variables are therefore removed in both profiles; the
- * execution profile additionally pins `core.worktree` to the intended
- * worktree on every invocation (`-c` outranks system/global/local config).
+ * execution profile additionally selects the validated worktree explicitly
+ * on every invocation (the `--work-tree` global option outranks retained
+ * `core.worktree` configuration, which `-c core.worktree` does not).
  */
 
 const SCRUB_EXACT = [
@@ -26,6 +27,15 @@ const SCRUB_EXACT = [
 
 const SCRUB_PREFIXES = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"] as const;
 
+/**
+ * Exact scrub contract (repository selection only, not a sandbox): removes
+ * the repository-selection/index/object overrides in SCRUB_EXACT, the
+ * GIT_CONFIG_COUNT/GIT_CONFIG_PARAMETERS overrides, and the per-index
+ * GIT_CONFIG_KEY / GIT_CONFIG_VALUE overrides. All other settings —
+ * including GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM, operator identity
+ * (user.name/email) and transport/credential configuration — are retained,
+ * so retained configuration can still affect descendant Git behavior.
+ */
 function scrubRepositorySelection(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const cleaned: NodeJS.ProcessEnv = { ...env };
   for (const key of SCRUB_EXACT) delete cleaned[key];
@@ -60,10 +70,12 @@ export function executionGitEnv(): NodeJS.ProcessEnv {
 }
 
 /**
- * `-c` prefix pinning the effective worktree to the validated directory.
- * Command-line `-c` outranks system, global and local configuration, so a
- * retained `core.worktree` elsewhere cannot redirect the invocation.
+ * Explicit worktree selection pinning the effective worktree to the validated
+ * directory. The `--work-tree` global option outranks retained system, global
+ * and local `core.worktree` configuration, so a conflicting setting elsewhere
+ * cannot redirect the invocation. (`-c core.worktree=` does not provide this:
+ * it loses to local configuration for worktree selection.)
  */
 export function worktreePinArgs(worktree: string): string[] {
-  return ["-c", `core.worktree=${worktree}`];
+  return [`--work-tree=${worktree}`];
 }
