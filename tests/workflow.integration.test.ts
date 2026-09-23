@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile, rename, symlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile, rename, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
@@ -45,6 +45,71 @@ describe("workflow integration", () => {
     expect((await stateStore.load())?.blockedReason).toContain("boundary check failed");
     expect(await readFile(join(outside, "BACKLOG.md"), "utf8")).toBe("outside backlog");
     expect(await readFile(join(outside, "CHANGELOG.md"), "utf8")).toBe("outside changelog");
+    expect(github.createdPullRequests).toEqual([]);
+  });
+  it("blocks finalization when the worktree .git pointer is swapped after review", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    // Decoy holding the reviewed commit under the run's branch: an unbound
+    // finalization would commit into it and push it to the decoy origin.
+    const decoyPath = join(fixture.root, "decoy");
+    const decoyOrigin = join(fixture.root, "decoy-origin.git");
+    await git(fixture.root, ["init", "--bare", decoyOrigin]);
+    await mkdir(decoyPath, { recursive: true });
+    await git(decoyPath, ["init", "-b", "main"]);
+    await git(decoyPath, ["config", "user.email", "decoy@example.test"]);
+    await git(decoyPath, ["config", "user.name", "Decoy"]);
+    await writeFile(join(decoyPath, "decoy.txt"), "decoy\n", "utf8");
+    await git(decoyPath, ["add", "-A"]);
+    await git(decoyPath, ["commit", "-m", "decoy fixture"]);
+    await git(decoyPath, ["remote", "add", "origin", decoyOrigin]);
+    await git(decoyPath, ["push", "-u", "origin", "main"]);
+    const decoyHead = (await execa("git", ["rev-parse", "HEAD"], { cwd: decoyPath })).stdout.trim();
+    const decoyCount = (await execa("git", ["rev-list", "--count", "HEAD"], { cwd: decoyPath })).stdout.trim();
+    let swapped = false;
+    const verify: typeof runVerification = async (cwd, commands, limits) => {
+      const result = await runVerification(cwd, commands, limits);
+      // Final verification is the only deterministic verification that
+      // observes a reviewed SHA; earlier calls delegate untouched.
+      const state = await stateStore.load();
+      if (result.passed && state?.reviewedSha && !swapped) {
+        swapped = true;
+        const head = (await execa("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim();
+        expect(head).toBe(state.reviewedSha);
+        const marker = join(cwd, ".git");
+        expect((await lstat(marker)).isFile()).toBe(true);
+        await git(decoyPath, ["fetch", cwd, `${state.branch}:${state.branch}`]);
+        await writeFile(marker, `gitdir: ${join(decoyPath, ".git")}\n`, "utf8");
+      }
+      return result;
+    };
+    await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore, verify }).runNext();
+    expect(swapped).toBe(true);
+    const state = await stateStore.load();
+    expect(state?.state).toBe("BLOCKED");
+    expect(state?.blockedReason).toContain("identity check failed");
+    // Decoy untouched: same HEAD/count, no issue branch pushed to either origin.
+    expect((await execa("git", ["rev-parse", "HEAD"], { cwd: decoyPath })).stdout.trim()).toBe(decoyHead);
+    expect((await execa("git", ["rev-list", "--count", "HEAD"], { cwd: decoyPath })).stdout.trim()).toBe(decoyCount);
+    expect((await execa("git", ["branch", "--list", "issue/*"], { cwd: decoyOrigin })).stdout.trim()).toBe("");
+    expect((await execa("git", ["branch", "--list", "issue/*"], { cwd: join(fixture.root, "origin.git") })).stdout.trim()).toBe("");
+    expect(github.createdPullRequests).toEqual([]);
+    expect(github.comments.some((comment) => comment.includes("Workflow blocked"))).toBe(true);
+  });
+  it("blocks rather than throws when records change during finalization", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const applyRecords: typeof applyFinalizationRecords = async (records) => {
+      const tampered = `${await readFile(records.backlogPath, "utf8")}\n# external edit\n`;
+      await writeFile(records.backlogPath, tampered, "utf8");
+      await applyFinalizationRecords(records);
+    };
+    await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore, applyRecords }).runNext();
+    const state = await stateStore.load();
+    expect(state?.state).toBe("BLOCKED");
+    expect(state?.blockedReason).toContain("boundary check failed");
     expect(github.createdPullRequests).toEqual([]);
   });
   it("runs a normal issue through review remediation and finalization", async () => {

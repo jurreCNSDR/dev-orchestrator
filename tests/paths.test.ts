@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import type { GitPin } from "../src/git-env.js";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -14,7 +15,7 @@ import {
 import { WorkflowRunner } from "../src/runner.js";
 import { StateStore } from "../src/state.js";
 import { expectedIssueWorktreePath, parseWorktreeListPorcelainZ } from "../src/git-identity.js";
-import { commitAll, createIssueWorktree, isRepositoryClean } from "../src/git.js";
+import { commitAll, createIssueWorktree, headSha, isRepositoryClean, removeCreatedWorktree } from "../src/git.js";
 import type { OrchestratorConfig } from "../src/config.js";
 import type { GitHubPort } from "../src/github.js";
 import type { CodingHarness } from "../src/harness.js";
@@ -35,6 +36,18 @@ async function temporaryRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "dev-orchestrator-paths-"));
   temporaryDirectories.push(root);
   return root;
+}
+
+/** Validation-equivalent pin for a main-checkout fixture (canonical root + its `.git` dir). */
+async function pinFor(repositoryPath: string): Promise<GitPin> {
+  const root = await realpath(repositoryPath);
+  return { worktree: root, gitDir: join(root, ".git") };
+}
+
+/** Validation-equivalent pin for a linked-worktree fixture, read before any conflict is planted. */
+async function linkedPinFor(worktreePath: string): Promise<GitPin> {
+  const gitDir = (await execFileAsync("git", ["rev-parse", "--absolute-git-dir"], { cwd: worktreePath })).stdout.trim();
+  return { worktree: await realpath(worktreePath), gitDir };
 }
 
 async function createRepo(root: string, name = "repo"): Promise<string> {
@@ -937,6 +950,136 @@ describe("git worktree identity", () => {
       .toThrow(/Incomplete git worktree list entry/);
   });
 
+  it("parses standard locked and prunable worktree fields", async () => {
+    const sha = "b".repeat(40);
+    const output = [
+      "worktree /tmp/locked-wt",
+      `HEAD ${sha}`,
+      "branch refs/heads/feature",
+      "locked offline disk",
+      "",
+      // Git emits no HEAD for a bare registration: `worktree <path>` + `bare`.
+      "worktree /tmp/bare-locked",
+      "bare",
+      "locked",
+      "",
+      "worktree /tmp/stale-wt",
+      `HEAD ${sha}`,
+      "branch refs/heads/stale",
+      "prunable",
+      ""
+    ].join(String.fromCharCode(0));
+    const records = parseWorktreeListPorcelainZ(output);
+    expect(records).toHaveLength(3);
+    expect(records[0]).toMatchObject({ path: "/tmp/locked-wt", locked: true, prunable: false });
+    expect(records[1]).toMatchObject({ path: "/tmp/bare-locked", bare: true, locked: true, prunable: false });
+    expect(records[2]).toMatchObject({ path: "/tmp/stale-wt", locked: false, prunable: true });
+  });
+
+  it("accepts prunable and bare entries exactly as git emits them", async () => {
+    const sha = "c".repeat(40);
+    // `prunable` carries a reason in real output, and a bare entry has no HEAD.
+    // Both previously threw and, because every issue-worktree validation parses
+    // the whole listing, took the entire repository down with them.
+    const output = [
+      "worktree /tmp/repo.git",
+      "bare",
+      "",
+      "worktree /tmp/gone",
+      `HEAD ${sha}`,
+      "branch refs/heads/gone",
+      "prunable gitdir file points to non-existent location",
+      ""
+    ].join(String.fromCharCode(0));
+    const records = parseWorktreeListPorcelainZ(output);
+    expect(records).toHaveLength(2);
+    expect(records[0]).toMatchObject({ path: "/tmp/repo.git", bare: true, head: "" });
+    expect(records[1]).toMatchObject({ path: "/tmp/gone", prunable: true, branch: "gone" });
+    // A non-bare record still has to carry HEAD.
+    expect(() => parseWorktreeListPorcelainZ(`worktree /tmp/x${NUL}branch refs/heads/y${NUL}`))
+      .toThrow(/Incomplete git worktree list entry/);
+  });
+
+  it("tolerates a locked sibling worktree during validation", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
+    const sibling = join(await realpath(root), "sibling");
+    await git(repositoryPath, ["worktree", "add", "-b", "sibling-branch", sibling]);
+    await git(repositoryPath, ["worktree", "lock", "--reason", "offline disk", sibling]);
+    // A standard `locked <reason>` token previously failed the strict
+    // parser and rejected an otherwise valid repository.
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    });
+    expect(resolved.backlogRel).toBe(join("docs", "BACKLOG.md"));
+  });
+
+  it("tolerates a stale prunable worktree registration during validation", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
+    const sibling = join(await realpath(root), "sibling");
+    await git(repositoryPath, ["worktree", "add", "-b", "sibling-branch", sibling]);
+    await rm(sibling, { recursive: true, force: true });
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    });
+    expect(resolved.backlogRel).toBe(join("docs", "BACKLOG.md"));
+  });
+
+  it("validates a linked worktree while a stale sibling is registered", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
+    const linked = join(await realpath(root), "linked");
+    await git(repositoryPath, ["worktree", "add", "-b", "linked-branch", linked]);
+    const stale = join(await realpath(root), "stale");
+    await git(repositoryPath, ["worktree", "add", "-b", "stale-branch", stale]);
+    await rm(stale, { recursive: true, force: true });
+    // A linked worktree is the case that actually parses the whole registration
+    // listing, and git annotates the deleted sibling `prunable <reason>`. The
+    // strict parser rejected that token and failed every validation closed.
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath: linked,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    });
+    expect(resolved.repositoryRoot).toBe(linked);
+    expect(resolved.backlogRel).toBe(join("docs", "BACKLOG.md"));
+  });
+
+  it("validates a linked worktree of a bare repository", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const mirror = join(await realpath(root), "mirror.git");
+    await git(root, ["clone", "--bare", repositoryPath, mirror]);
+    const linked = join(await realpath(root), "from-bare");
+    await git(mirror, ["worktree", "add", linked, "main"]);
+    // The listing here contains the bare registration, which git prints with no
+    // HEAD line at all; requiring HEAD on every record rejected the whole repo.
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath: linked,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md"
+    });
+    expect(resolved.repositoryRoot).toBe(linked);
+    expect(resolved.backlogRel).toBe(join("docs", "BACKLOG.md"));
+  });
+
   it("validates identity under hostile environment overrides", async () => {
     const root = await temporaryRoot();
     const repositoryPath = await createRepo(root);
@@ -961,8 +1104,8 @@ describe("git worktree identity", () => {
       // Execution still targets the validated repository, not the decoy:
       // the decoy is left dirty while the real repository reports clean.
       await writeFile(join(decoy, "dirty.txt"), "decoy\n", "utf8");
-      expect(await isRepositoryClean(repositoryPath)).toBe(true);
-      expect(await isRepositoryClean(decoy)).toBe(false);
+      expect(await isRepositoryClean(await pinFor(repositoryPath))).toBe(true);
+      expect(await isRepositoryClean(await pinFor(decoy))).toBe(false);
     });
   });
 
@@ -974,7 +1117,7 @@ describe("git worktree identity", () => {
     await git(root, ["init", "--bare", bare]);
     await git(repositoryPath, ["remote", "add", "origin", bare]);
     await git(repositoryPath, ["push", "-u", "origin", "main"]);
-    const worktreePath = join(root, "worktrees", "wt-1");
+    const worktreePath = join(await realpath(root), "worktrees", "wt-1");
     await withPoisonedEnv({
       GIT_DIR: join(decoy, ".git"),
       GIT_WORK_TREE: decoy,
@@ -982,7 +1125,7 @@ describe("git worktree identity", () => {
       GIT_CONFIG_KEY_0: "core.worktree",
       GIT_CONFIG_VALUE_0: decoy
     }, async () => {
-      await createIssueWorktree({ repositoryPath, baseBranch: "main", branch: "issue/1-x", worktreePath });
+      await createIssueWorktree({ pin: await pinFor(repositoryPath), baseBranch: "main", branch: "issue/1-x", worktreePath });
     });
     const listed = (await execFileAsync("git", ["worktree", "list", "--porcelain"], { cwd: repositoryPath })).stdout;
     expect(listed).toContain(worktreePath);
@@ -1002,7 +1145,7 @@ describe("git worktree identity", () => {
       GIT_CONFIG_KEY_0: "core.worktree",
       GIT_CONFIG_VALUE_0: decoy
     }, async () => {
-      await commitAll(repositoryPath, "hostile env commit");
+      await commitAll(await pinFor(repositoryPath), "hostile env commit");
     });
     const after = (await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: decoy })).stdout.trim();
     expect(after).toBe(before);
@@ -1015,8 +1158,8 @@ describe("git worktree identity", () => {
     // elsewhere (see "rejects a repository whose core.worktree points
     // elsewhere" above). This test covers the execution adapter instead: a
     // conflicting local `core.worktree` planted in-window after validation
-    // must not redirect production reads or writes. `-c core.worktree`
-    // does not pin worktree selection; the explicit `--work-tree` option does.
+    // must not redirect production reads or writes. The explicit
+    // `--git-dir` + `--work-tree` pin binds both selections.
     const root = await temporaryRoot();
     const repositoryPath = await createRepo(root);
     const victim = await createRepo(root, "victim");
@@ -1025,13 +1168,13 @@ describe("git worktree identity", () => {
     const victimCount = (await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: victim })).stdout.trim();
     // Read path observes the validated repository, not the dirty victim.
     await writeFile(join(victim, "dirty.txt"), "victim\n", "utf8");
-    expect(await isRepositoryClean(repositoryPath)).toBe(true);
-    expect(await isRepositoryClean(victim)).toBe(false);
-    // Write path: the intended change commits to the validated repository.
+    expect(await isRepositoryClean(await pinFor(repositoryPath))).toBe(true);
+    expect(await isRepositoryClean(await pinFor(victim))).toBe(false);
+    // Write path: the intended change commits to the validated repository
+    // (verified through the pin; unpinned reads would follow the plant).
     await writeFile(join(repositoryPath, "pinned.txt"), "pinned\n", "utf8");
-    await commitAll(repositoryPath, "pinned commit under conflicting core.worktree");
-    const log = (await execFileAsync("git", ["log", "--oneline", "-1"], { cwd: repositoryPath })).stdout;
-    expect(log).toContain("pinned commit under conflicting core.worktree");
+    const sha = await commitAll(await pinFor(repositoryPath), "pinned commit under conflicting core.worktree");
+    expect(await headSha(await pinFor(repositoryPath))).toBe(sha);
     // Victim untouched: same HEAD, same commit count, dirty file still only
     // untracked (no staged or committed victim change).
     expect((await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: victim })).stdout.trim()).toBe(victimHead);
@@ -1047,18 +1190,18 @@ describe("git worktree identity", () => {
     await git(root, ["init", "--bare", bare]);
     await git(repositoryPath, ["remote", "add", "origin", bare]);
     await git(repositoryPath, ["push", "-u", "origin", "main"]);
-    const worktreePath = join(root, "worktrees", "wt-linked");
-    await createIssueWorktree({ repositoryPath, baseBranch: "main", branch: "issue/1-linked", worktreePath });
+    const worktreePath = join(await realpath(root), "worktrees", "wt-linked");
+    await createIssueWorktree({ pin: await pinFor(repositoryPath), baseBranch: "main", branch: "issue/1-linked", worktreePath });
+    const worktreePin = await linkedPinFor(worktreePath);
     // Plant the conflict in the shared local configuration in-window.
     await git(repositoryPath, ["config", "core.worktree", victim]);
     const victimHead = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: victim })).stdout.trim();
     await writeFile(join(worktreePath, "linked.txt"), "linked\n", "utf8");
-    expect(await isRepositoryClean(worktreePath)).toBe(false);
-    await commitAll(worktreePath, "linked worktree pinned commit");
-    const log = (await execFileAsync("git", ["log", "--oneline", "-1"], { cwd: worktreePath })).stdout;
-    expect(log).toContain("linked worktree pinned commit");
+    expect(await isRepositoryClean(worktreePin)).toBe(false);
+    const linkedSha = await commitAll(worktreePin, "linked worktree pinned commit");
+    expect(await headSha(worktreePin)).toBe(linkedSha);
     expect((await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: victim })).stdout.trim()).toBe(victimHead);
-    expect(await isRepositoryClean(victim)).toBe(true);
+    expect(await isRepositoryClean(await pinFor(victim))).toBe(true);
   });
 
   it("blocks a pre-created worktree symlink before any harness write", async () => {
@@ -1160,5 +1303,100 @@ describe("git worktree identity", () => {
     expect(blocked.blockedReason).toContain("identity check failed");
     const after = (await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: decoy })).stdout.trim();
     expect(after).toBe(before);
+  });
+});
+
+describe("worktree creation boundaries", () => {
+  function creationConfig(root: string, repositoryPath: string): OrchestratorConfig {
+    return {
+      repository: "example/repository",
+      repositoryPath,
+      statePath: join(root, "state", "run.json"),
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md",
+      baseBranch: "main",
+      maxReviewCycles: 2,
+      maxVerificationRemediations: 1,
+      validation: [],
+      preflight: { requiredEnv: [], commands: [] },
+      modelPolicy: {}
+    };
+  }
+
+  it("rejects creation under a symlinked parent before any fetch or checkout", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    // No origin is configured on purpose: a fetch-first implementation would
+    // fail with a fetch error, so the symlink error proves ordering.
+    const canonical = await realpath(repositoryPath);
+    const victim = join(root, "victim-tree");
+    await mkdir(victim, { recursive: true });
+    const expected = expectedIssueWorktreePath(canonical, 1);
+    await symlink(victim, dirname(expected));
+    await expect(createIssueWorktree({
+      pin: await pinFor(repositoryPath),
+      baseBranch: "main",
+      branch: "issue/1-fixture",
+      worktreePath: expected
+    })).rejects.toThrow(/symlink/);
+    // No checkout side effects: victim empty, no branch, no registration.
+    expect(await readdir(victim)).toEqual([]);
+    expect((await execFileAsync("git", ["branch", "--list", "issue/*"], { cwd: repositoryPath })).stdout.trim()).toBe("");
+    expect((await execFileAsync("git", ["worktree", "list", "--porcelain"], { cwd: repositoryPath })).stdout).not.toContain(expected);
+  });
+
+  it("fails the run locally with zero GitHub mutations when the destination parent is a symlink", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const canonical = await realpath(repositoryPath);
+    const victim = join(root, "victim-tree");
+    await mkdir(victim, { recursive: true });
+    const expected = expectedIssueWorktreePath(canonical, 1);
+    await symlink(victim, dirname(expected));
+    const adapters = countingAdapters();
+    const pullRequests: string[] = [];
+    const github: GitHubPort = {
+      ...adapters.github,
+      createPullRequest: async () => {
+        pullRequests.push("createPullRequest");
+        return { number: 1, url: "https://example.test/pulls/1" };
+      }
+    };
+    const config = creationConfig(root, repositoryPath);
+    const stateStore = new StateStore(config.statePath);
+    await expect(new WorkflowRunner(config, { ...adapters, github, stateStore }).runIssue(1))
+      .rejects.toBeInstanceOf(InvalidRepositoryPathError);
+    // getIssue is a read; no mutation may occur: no comments, no PRs, and no
+    // write-capable harness stage (plan is read-only and precedes creation).
+    expect(adapters.fetchedIssues).toEqual([1]);
+    expect(adapters.comments).toEqual([]);
+    expect(pullRequests).toEqual([]);
+    expect(adapters.harnessCalls).toEqual(["plan"]);
+    // No outside files, no branch, no registration.
+    expect(await readdir(victim)).toEqual([]);
+    expect((await execFileAsync("git", ["branch", "--list", "issue/*"], { cwd: repositoryPath })).stdout.trim()).toBe("");
+    expect((await execFileAsync("git", ["worktree", "list", "--porcelain"], { cwd: repositoryPath })).stdout).not.toContain(expected);
+    // Planning progress is preserved for resume after the owner removes the link.
+    const saved = await stateStore.load();
+    expect(saved?.plan?.status).toBe("READY");
+    expect(saved?.state).toBe("PLANNING");
+    expect(saved?.blockedReason).toBeUndefined();
+  });
+
+  it("rolls back registration, branch and directory for a created-but-invalid worktree", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
+    const pin = await pinFor(repositoryPath);
+    const worktreePath = join(await realpath(root), "worktrees", "wt-rollback");
+    await createIssueWorktree({ pin, baseBranch: "main", branch: "issue/9-rollback", worktreePath });
+    expect((await execFileAsync("git", ["worktree", "list", "--porcelain"], { cwd: repositoryPath })).stdout).toContain(worktreePath);
+    await removeCreatedWorktree({ pin, branch: "issue/9-rollback", worktreePath });
+    expect((await execFileAsync("git", ["worktree", "list", "--porcelain"], { cwd: repositoryPath })).stdout).not.toContain(worktreePath);
+    expect((await execFileAsync("git", ["branch", "--list", "issue/9-rollback"], { cwd: repositoryPath })).stdout.trim()).toBe("");
+    await expect(lstat(worktreePath)).rejects.toThrow();
   });
 });

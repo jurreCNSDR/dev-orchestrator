@@ -10,11 +10,23 @@ import {
   createIssueWorktree,
   diffAgainstBase,
   productionGitOperations,
+  removeCreatedWorktree,
   type GitOperations
 } from "./git.js";
+import type { GitPin } from "./git-env.js";
 import { runVerification } from "./verify.js";
 import { InvalidRepositoryPathError, formatResolvedPaths, assertWorktreeRecordBounds, normalizeConfigPaths, resolvedPathMismatch, type ResolvedRepositoryPaths, type WorktreeBinding } from "./paths.js";
 import { assertIssueWorktree, expectedIssueWorktreePath, type ValidatedWorktree } from "./git-identity.js";
+
+/** Repository-selection pin for the configured base repository. */
+function basePin(resolved: ResolvedRepositoryPaths): GitPin {
+  return { worktree: resolved.repositoryRoot, gitDir: resolved.gitDir };
+}
+
+/** Repository-selection pin from a fresh worktree validation. */
+function worktreePin(validated: ValidatedWorktree): GitPin {
+  return { worktree: validated.canonicalWorktree, gitDir: validated.gitDir };
+}
 import {
   implementPrompt,
   planPrompt,
@@ -72,10 +84,10 @@ export class WorkflowRunner {
 
   async runNext(options: RunnerOptions = {}): Promise<void> {
     return this.withLock(async () => {
-      await this.normalizeConfiguredPaths();
+      const resolved = await this.normalizeConfiguredPaths();
       await this.assertNoActiveRun();
       const item = await getNextBacklogItem(this.config.repositoryPath, this.config.backlogPath);
-      await this.runIssueLocked(item.issueNumber, options);
+      await this.runIssueLocked(item.issueNumber, options, resolved);
     });
   }
 
@@ -94,8 +106,16 @@ export class WorkflowRunner {
     return normalizeConfigPaths(this.config);
   }
 
-  private async runIssueLocked(issueNumber: number, options: RunnerOptions = {}): Promise<void> {
-    const resolved = await this.normalizeConfiguredPaths();
+  private async runIssueLocked(
+    issueNumber: number,
+    options: RunnerOptions = {},
+    /** Already-normalized paths from this same locked section, if the caller has them. */
+    preResolved?: ResolvedRepositoryPaths
+  ): Promise<void> {
+    // Backlog selection resolves the configuration to pick an issue; re-deriving
+    // it here would spawn the discovery `git rev-parse` processes a second time
+    // for an answer that cannot have changed under the held lock.
+    const resolved = preResolved ?? (await this.normalizeConfiguredPaths());
     console.log(`Resolved repository paths:\n${formatResolvedPaths(resolved)}`);
     await this.assertNoActiveRun();
     const issue = await this.github.getIssue(issueNumber);
@@ -126,14 +146,14 @@ export class WorkflowRunner {
     };
     await this.stateStore.save(state);
 
-    const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy });
+    const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy, pin: basePin(resolved), git: this.git });
     if (!preflight.passed) {
       await this.block(state, issue, `Pre-flight failed:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
       return;
     }
 
     state = await this.stateStore.transition(state, "PLANNING");
-    await this.planAndContinue(state, issue, options);
+    await this.planAndContinue(state, issue, options, basePin(resolved));
   }
 
   private async assertNoActiveRun(): Promise<void> {
@@ -234,12 +254,12 @@ export class WorkflowRunner {
         // the ambiguous-write recovery.
         const recovered = await this.requireWorktree(state, issue);
         if (!recovered) return;
-        if (!(await this.git.isRepositoryClean(state.worktreePath))) {
+        if (!(await this.git.isRepositoryClean(worktreePin(recovered)))) {
           await this.block(state, issue, `${state.blockedReason}\nThe implementation worktree is still dirty. Clean it or explicitly resolve the partial changes before retrying.`);
           return;
         }
       }
-      const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy: state.policy });
+      const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy: state.policy, pin: basePin(resolved), git: this.git });
       if (!preflight.passed) {
         await this.block(state, issue, `Pre-flight still fails:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
         return;
@@ -261,14 +281,14 @@ export class WorkflowRunner {
 
     if (!state.plan) {
       state = await this.stateStore.transition(state, "PLANNING");
-      await this.planAndContinue(state, issue, options);
+      await this.planAndContinue(state, issue, options, basePin(resolved));
       return;
     }
 
-    await this.continueWorkflow(state, issue, options);
+    await this.continueWorkflow(state, issue, options, basePin(resolved));
   }
 
-  private async planAndContinue(state: RunState, issue: GitHubIssue, options: RunnerOptions): Promise<void> {
+  private async planAndContinue(state: RunState, issue: GitHubIssue, options: RunnerOptions, pin: GitPin): Promise<void> {
     const plan = await this.harness.plan(
       this.config.repositoryPath,
       planPrompt({
@@ -294,11 +314,11 @@ export class WorkflowRunner {
       state = gated;
     }
 
-    await this.continueWorkflow(state, issue, options);
+    await this.continueWorkflow(state, issue, options, pin);
   }
 
-  private async continueWorkflow(state: RunState, issue: GitHubIssue, options: RunnerOptions): Promise<void> {
-    state = await this.ensureWorktree(state, issue);
+  private async continueWorkflow(state: RunState, issue: GitHubIssue, options: RunnerOptions, pin: GitPin): Promise<void> {
+    state = await this.ensureWorktree(state, issue, pin);
     if (state.state === "BLOCKED") return;
     if (state.state === "FINALIZING") {
       await this.finalize(state, issue);
@@ -328,7 +348,7 @@ export class WorkflowRunner {
     await this.finalize(state, issue);
   }
 
-  private async ensureWorktree(state: RunState, issue: GitHubIssue): Promise<RunState> {
+  private async ensureWorktree(state: RunState, issue: GitHubIssue, base: GitPin): Promise<RunState> {
     const worktreePath = state.worktreePath ?? expectedIssueWorktreePath(this.config.repositoryPath, issue.number);
 
     if (!state.worktreePath) {
@@ -341,15 +361,35 @@ export class WorkflowRunner {
       if (state.baseSha) {
         return this.block(state, issue, `Saved worktree no longer exists: ${worktreePath}`);
       }
+      // Creation-path failures are admission rejections, not mid-run
+      // integrity failures: a rejected destination must cause zero GitHub,
+      // harness or worktree writes, so boundary violations propagate as a
+      // local error (resume retries after the owner removes the cause)
+      // instead of a blocker comment.
       try {
         await createIssueWorktree({
-          repositoryPath: this.config.repositoryPath,
+          pin: base,
           baseBranch: this.config.baseBranch,
           branch: state.branch,
           worktreePath
         });
       } catch (error) {
+        if (error instanceof InvalidRepositoryPathError) throw error;
         return this.block(state, issue, `Could not create isolated worktree: ${errorMessage(error)}`);
+      }
+      // Freshly created worktrees are validated without a blocker comment so
+      // a rejected destination still causes zero GitHub calls; our own
+      // registration is rolled back first.
+      try {
+        await assertIssueWorktree({
+          repoRoot: this.config.repositoryPath,
+          worktreePath,
+          issueNumber: issue.number,
+          branch: state.branch
+        });
+      } catch (error) {
+        await removeCreatedWorktree({ pin: base, branch: state.branch, worktreePath });
+        throw new InvalidRepositoryPathError(`Issue worktree identity check failed after creation: ${errorMessage(error)}`);
       }
     }
 
@@ -359,12 +399,13 @@ export class WorkflowRunner {
     if (!validated) {
       return (await this.stateStore.load()) ?? state;
     }
+    const pin = worktreePin(validated);
 
     if (!state.baseSha) {
-      state = { ...state, baseSha: await this.git.headSha(worktreePath), updatedAt: new Date().toISOString() };
+      state = { ...state, baseSha: await this.git.headSha(pin), updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     }
-    const inferredPolicy = strengthenPolicy(state.policy, issue.body, await this.git.changedFilesBetween(worktreePath, `origin/${this.config.baseBranch}`, await this.git.headSha(worktreePath)));
+    const inferredPolicy = strengthenPolicy(state.policy, issue.body, await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, await this.git.headSha(pin)));
     if (JSON.stringify(inferredPolicy.requirements) !== JSON.stringify(state.policy.requirements)) {
       state = { ...state, policy: inferredPolicy, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
@@ -378,10 +419,16 @@ export class WorkflowRunner {
     options: RunnerOptions
   ): Promise<RunState | null> {
     const cwd = state.worktreePath!;
+    // Bound reads below must target the validated tree even if metadata was
+    // retargeted since ensureWorktree (the pre-commit re-proof follows the
+    // harness window regardless).
+    const admitted = await this.requireWorktree(state, issue);
+    if (!admitted) return null;
+    const admittedPin = worktreePin(admitted);
 
     if (!state.execution || state.execution.status !== "COMPLETED") {
       const knownOwnerStop = state.execution?.status === "NEEDS_OWNER";
-      if (!knownOwnerStop && state.state === "IMPLEMENTING" && !(await this.git.isRepositoryClean(cwd))) {
+      if (!knownOwnerStop && state.state === "IMPLEMENTING" && !(await this.git.isRepositoryClean(admittedPin))) {
         await this.block(
           state,
           issue,
@@ -446,8 +493,9 @@ export class WorkflowRunner {
       // The harness window since ensureWorktree allows metadata retargeting:
       // re-prove identity (including the common-dir relationship) before the
       // orchestrator commits and accepts SHA evidence.
-      if (!(await this.requireWorktree(state, issue))) return null;
-      const sha = await this.git.commitAll(cwd, `Implement #${issue.number}: ${issue.title}`);
+      const preCommit = await this.requireWorktree(state, issue);
+      if (!preCommit) return null;
+      const sha = await this.git.commitAll(worktreePin(preCommit), `Implement #${issue.number}: ${issue.title}`);
       state = {
         ...state,
         implementationSha: sha,
@@ -501,8 +549,9 @@ export class WorkflowRunner {
       return null;
     }
 
-    if (!(await this.requireWorktree(state, issue))) return null;
-    const sha = await this.git.commitAll(cwd, `Address #${issue.number} review and verification findings`);
+    const preCommit = await this.requireWorktree(state, issue);
+    if (!preCommit) return null;
+    const sha = await this.git.commitAll(worktreePin(preCommit), `Address #${issue.number} review and verification findings`);
     state = {
       ...state,
       implementationSha: sha,
@@ -521,10 +570,16 @@ export class WorkflowRunner {
     options: RunnerOptions
   ): Promise<RunState | null> {
     const cwd = state.worktreePath!;
+    // Bound reads must target the validated tree; the pin makes them immune
+    // to metadata retargeting during verification (commit-time re-proof and
+    // finalization re-proofs follow downstream regardless).
+    const admitted = await this.requireWorktree(state, issue);
+    if (!admitted) return null;
+    const pin = worktreePin(admitted);
 
     while (true) {
-      const sha = await this.git.headSha(cwd);
-      const changedFiles = await this.git.changedFilesBetween(cwd, `origin/${this.config.baseBranch}`, sha);
+      const sha = await this.git.headSha(pin);
+      const changedFiles = await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, sha);
       const kinds = requiredSpecialVerifications(state, issue, changedFiles);
       state = { ...state, requiredSpecialVerifications: kinds };
       await this.stateStore.save(state);
@@ -550,7 +605,7 @@ export class WorkflowRunner {
           this.profile(modelRoleForVerification(kind), state)
         );
 
-        if (!(await this.git.isRepositoryClean(cwd))) {
+        if (!(await this.git.isRepositoryClean(pin))) {
           await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
           return null;
         }
@@ -607,16 +662,21 @@ export class WorkflowRunner {
     const kinds: ReviewKind[] = [];
     if (state.policy.requirements.freshIndependentReview) kinds.push("independent");
     if (state.policy.requirements.adversarialSecurityReview) kinds.push("security");
+    // Reviews read the real diff and SHAs: prove identity first so bound
+    // reads target the validated tree.
+    const admitted = await this.requireWorktree(state, issue);
+    if (!admitted) return null;
+    const pin = worktreePin(admitted);
     if (!kinds.length) {
-      state = { ...state, reviewedSha: await this.git.headSha(state.worktreePath!), updatedAt: new Date().toISOString() };
+      state = { ...state, reviewedSha: await this.git.headSha(pin), updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
       return state;
     }
 
     while (true) {
       const cwd = state.worktreePath!;
-      const sha = await this.git.headSha(cwd);
-      const diff = await diffAgainstBase(cwd, this.config.baseBranch);
+      const sha = await this.git.headSha(pin);
+      const diff = await diffAgainstBase(pin, this.config.baseBranch);
       const actionable: ReviewFinding[] = [];
 
       for (const kind of kinds) {
@@ -640,7 +700,7 @@ export class WorkflowRunner {
           this.profile(kind === "security" ? "security-review" : "independent-review", state)
         );
 
-        if (!(await this.git.isRepositoryClean(cwd))) {
+        if (!(await this.git.isRepositoryClean(pin))) {
           await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
           return null;
         }
@@ -703,7 +763,8 @@ export class WorkflowRunner {
     // every resume, so a replacement can never become the trusted root.
     const validated = await this.requireWorktree(state, issue);
     if (!validated) return;
-    const binding: WorktreeBinding = { root: validated.canonicalWorktree, dev: validated.dev, ino: validated.ino };
+    let binding: WorktreeBinding = { root: validated.canonicalWorktree, dev: validated.dev, ino: validated.ino };
+    let pin = worktreePin(validated);
     const checkRecords = (backlogAbs: string, changelogAbs: string) =>
       assertWorktreeRecordBounds(binding, { backlogAbs, changelogAbs });
     const checkConfiguredRecords = () =>
@@ -720,6 +781,15 @@ export class WorkflowRunner {
       }
 
       state = await this.stateStore.transition(state, "FINALIZING");
+      // Final verification is write-capable and runs with the worktree as
+      // cwd: re-prove Git identity (not just record bounds) before any SHA
+      // acceptance, commit or push, and rebind both the filesystem binding
+      // and the Git pin to the fresh proof. A `.git`-pointer swap during
+      // verification must BLOCK here, never redirect publication.
+      const postVerify = await this.requireWorktree(state, issue);
+      if (!postVerify) return;
+      binding = { root: postVerify.canonicalWorktree, dev: postVerify.dev, ino: postVerify.ino };
+      pin = worktreePin(postVerify);
       // The pre-run boundary check cannot cover the harness window: re-prove
       // both records against the established binding before reading them.
       try {
@@ -728,9 +798,9 @@ export class WorkflowRunner {
         await this.block(state, issue, `Finalization record boundary check failed: ${errorMessage(error)}`);
         return;
       }
-      const currentSha = await this.git.headSha(cwd);
+      const currentSha = await this.git.headSha(pin);
       const allowed = new Set([this.config.backlogPath, this.config.changelogPath]);
-      const dirtyFiles = await this.git.workingTreeFiles(cwd);
+      const dirtyFiles = await this.git.workingTreeFiles(pin);
       const unexpectedDirty = dirtyFiles.filter((file) => !allowed.has(file));
       if (unexpectedDirty.length) {
         await this.block(state, issue, `Finalization found unexpected worktree changes: ${unexpectedDirty.join(", ")}`);
@@ -777,12 +847,12 @@ export class WorkflowRunner {
           await this.block(state, issue, `Finalization record boundary check failed before committing: ${errorMessage(error)}`);
           return;
         }
-        finalSha = await this.git.isRepositoryClean(cwd) ? currentSha : await this.git.commitAll(cwd, `Finalize #${issue.number}: ${issue.title}`);
+        finalSha = await this.git.isRepositoryClean(pin) ? currentSha : await this.git.commitAll(pin, `Finalize #${issue.number}: ${issue.title}`);
       } else {
-        const parent = await this.git.parentSha(cwd, "HEAD");
-        const files = await this.git.changedFilesBetween(cwd, state.reviewedSha!, currentSha);
+        const parent = await this.git.parentSha(pin, "HEAD");
+        const files = await this.git.changedFilesBetween(pin, state.reviewedSha!, currentSha);
         const unexpected = files.filter((file) => !allowed.has(file));
-        if (parent !== state.reviewedSha || unexpected.length || !(await this.git.isRepositoryClean(cwd))) {
+        if (parent !== state.reviewedSha || unexpected.length || !(await this.git.isRepositoryClean(pin))) {
           await this.block(state, issue, `Cannot reconcile finalization safely: expected one clean commit from reviewed SHA ${state.reviewedSha} changing only ${[...allowed].join(" and ")}; found parent ${parent ?? "none"}, files ${files.join(", ") || "none"}.`);
           return;
         }
@@ -811,8 +881,8 @@ export class WorkflowRunner {
             reviewsRequired: state.policy.requirements.freshIndependentReview || state.policy.requirements.adversarialSecurityReview,
             workflowRequirements: state.policy.requirements,
             historyDate: state.createdAt.slice(0, 10),
-            sourceBacklog: await this.git.fileAtCommit(cwd, state.reviewedSha!, this.config.backlogPath),
-            sourceChangelog: await this.git.fileAtCommit(cwd, state.reviewedSha!, this.config.changelogPath)
+            sourceBacklog: await this.git.fileAtCommit(pin, state.reviewedSha!, this.config.backlogPath),
+            sourceChangelog: await this.git.fileAtCommit(pin, state.reviewedSha!, this.config.changelogPath)
           });
           await validateFinalizationRecords(recoveredRecords);
         } catch (error) {
@@ -822,8 +892,8 @@ export class WorkflowRunner {
         finalSha = currentSha;
       }
 
-      const finalParent = finalSha === state.reviewedSha ? null : await this.git.parentSha(cwd, finalSha);
-      const finalFiles = finalSha === state.reviewedSha ? [] : await this.git.changedFilesBetween(cwd, state.reviewedSha!, finalSha);
+      const finalParent = finalSha === state.reviewedSha ? null : await this.git.parentSha(pin, finalSha);
+      const finalFiles = finalSha === state.reviewedSha ? [] : await this.git.changedFilesBetween(pin, state.reviewedSha!, finalSha);
       if (finalSha !== state.reviewedSha && (finalParent !== state.reviewedSha || finalFiles.some((file) => !allowed.has(file)))) {
         await this.block(state, issue, `Finalization commit ${finalSha} does not match the reviewed SHA and allowed-record boundary.`);
         return;
@@ -832,8 +902,10 @@ export class WorkflowRunner {
       state = { ...state, finalSha, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     } else {
-      const currentSha = await this.git.headSha(cwd);
-      if (currentSha !== state.finalSha || !(await this.git.isRepositoryClean(cwd))) {
+      // No write-capable stage runs on this path, so the entry proof's pin
+      // still applies; the pre-publication re-proof below refreshes it.
+      const currentSha = await this.git.headSha(pin);
+      if (currentSha !== state.finalSha || !(await this.git.isRepositoryClean(pin))) {
         await this.block(state, issue, `Saved finalization SHA ${state.finalSha} does not match a clean implementation worktree at ${currentSha}.`);
         return;
       }
@@ -844,14 +916,19 @@ export class WorkflowRunner {
       await this.block(state, issue, "Finalization has no persisted verification evidence.");
       return;
     }
-    // Publication acts on this tree: prove the binding once more before push.
+    // Publication acts on this tree: prove Git identity once more (not just
+    // record bounds) before push, so a `.git` swap after the commit proof
+    // cannot redirect publication either.
+    const prePush = await this.requireWorktree(state, issue);
+    if (!prePush) return;
+    pin = worktreePin(prePush);
     try {
       await checkConfiguredRecords();
     } catch (error) {
       await this.block(state, issue, `Finalization record boundary check failed before publication: ${errorMessage(error)}`);
       return;
     }
-    await this.git.pushBranch(cwd, state.branch);
+    await this.git.pushBranch(pin, state.branch);
     const findings = currentFindings(state, state.reviewedSha!);
     const existingPr = await this.github.findOpenPullRequestForIssue(issue.number);
     const pr = existingPr ?? await this.github.createPullRequest({

@@ -5,7 +5,8 @@ import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { runBoundedCommand } from "../src/command-runner.js";
-import { executionGitEnv } from "../src/git-env.js";
+import { executionGitEnv, type GitPin } from "../src/git-env.js";
+import { commitAll, createIssueWorktree, headSha, workingTreeFiles } from "../src/git.js";
 import { CodexCliHarness } from "../src/harness.js";
 
 const execFileAsync = promisify(execFile);
@@ -35,6 +36,12 @@ async function createRepo(root: string, name = "repo"): Promise<string> {
   await git(repositoryPath, ["add", "-A"]);
   await git(repositoryPath, ["commit", "-m", "fixture"]);
   return repositoryPath;
+}
+
+/** Validation-equivalent pin for a main-checkout fixture, read before any swap. */
+async function pinFor(repositoryPath: string): Promise<GitPin> {
+  const root = await realpath(repositoryPath);
+  return { worktree: root, gitDir: join(root, ".git") };
 }
 
 /** Poison repository-selection overrides on the parent env; restore in `finally`. */
@@ -216,5 +223,48 @@ describe("execution environment scrub contract", () => {
       expect(captured.env[key], key).toBeUndefined();
     }
     expect(captured.env[SENTINEL_KEY]).toBe("retained");
+  });
+
+  it("bound reads and commits ignore a swapped .git pointer file", async () => {
+    // `--work-tree` alone leaves git-dir discovery to the mutable `.git`
+    // pointer; the dual pin must hold reads and writes on the validated
+    // admin dir after an in-window repoint at a victim repository.
+    // (Dir-to-file marker replacement is a shape change: that channel is
+    // closed by identity re-validation, which the runner re-proves before
+    // every commit and push — the pin covers redirections that preserve the
+    // validated marker shape, including env/config overrides.)
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const victim = await createRepo(root, "victim");
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
+    const worktreePath = join(await realpath(root), "worktrees", "wt-pin");
+    await createIssueWorktree({ pin: await pinFor(repositoryPath), baseBranch: "main", branch: "issue/7-pin", worktreePath });
+    // Validation-time pin: the worktree's real admin dir (a directory).
+    const adminDir = (await execFileAsync("git", ["rev-parse", "--absolute-git-dir"], { cwd: worktreePath })).stdout.trim();
+    const pin: GitPin = { worktree: await realpath(worktreePath), gitDir: adminDir };
+    const victimHead = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: victim })).stdout.trim();
+    const victimCount = (await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: victim })).stdout.trim();
+    // In-window swap preserving the file shape: repoint at the victim.
+    await writeFile(join(worktreePath, ".git"), `gitdir: ${join(victim, ".git")}\n`, "utf8");
+    // Control: unpinned git follows the swap (the test is not vacuous).
+    expect((await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: worktreePath })).stdout.trim()).toBe(victimHead);
+    // Bound reads still observe the validated worktree: our change is
+    // visible, victim files are not.
+    await writeFile(join(worktreePath, "pinned.txt"), "pinned\n", "utf8");
+    await writeFile(join(victim, "dirty.txt"), "victim\n", "utf8");
+    const files = await workingTreeFiles(pin);
+    expect(files).toContain("pinned.txt");
+    expect(files).not.toContain("dirty.txt");
+    // Bound writes land in the validated admin dir: the issue branch in the
+    // real repository advances to the new commit.
+    const sha = await commitAll(pin, "pinned commit under swapped pointer");
+    expect(await headSha(pin)).toBe(sha);
+    expect((await execFileAsync("git", ["rev-parse", "issue/7-pin"], { cwd: repositoryPath })).stdout.trim()).toBe(sha);
+    // Victim untouched: same HEAD, same commit count.
+    expect((await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: victim })).stdout.trim()).toBe(victimHead);
+    expect((await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: victim })).stdout.trim()).toBe(victimCount);
   });
 });

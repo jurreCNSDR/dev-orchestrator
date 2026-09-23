@@ -2,7 +2,8 @@ import { constants } from "node:fs";
 import { access, lstat, open, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readBoundedFile } from "./bounded-file.js";
-import { assertGitWorktreeIdentity } from "./git-identity.js";
+import { assertGitWorktreeIdentity, isDirectlyUnderWorktreesFolder } from "./git-identity.js";
+import { walkAncestorsSymlinkFree } from "./ancestors.js";
 import type { OrchestratorConfig } from "./config.js";
 
 /** Size cap for tiny git reference files (`.git` pointers, commondir/gitdir). */
@@ -26,6 +27,9 @@ export interface RepositoryPathInput {
 export interface ResolvedRepositoryPaths {
   /** Canonical repository root: existing directory, not a symlink, Git worktree top level. */
   repositoryRoot: string;
+  /** Canonical Git admin dir from validation-time identity. Binds orchestrator
+   * Git invocations (`--git-dir`); in-memory only, never persisted. */
+  gitDir: string;
   /** Canonical absolute record paths, both contained beneath the repository root. */
   backlogAbs: string;
   changelogAbs: string;
@@ -77,11 +81,12 @@ async function readSmallRef(path: string, what: string, repositoryRoot: string):
 export async function resolveRepositoryPaths(input: RepositoryPathInput): Promise<ResolvedRepositoryPaths> {
   const baseDir = input.baseDir ?? process.cwd();
   if (!input.repositoryPath) fail("Configured repository path is empty.");
-  const repositoryRoot = await resolveRepositoryRoot(input.repositoryPath, baseDir);
+  const { root: repositoryRoot, gitDir } = await resolveRepositoryRoot(input.repositoryPath, baseDir);
   const backlogAbs = await resolveRecordPath("backlog", input.backlogPath, repositoryRoot);
   const changelogAbs = await resolveRecordPath("changelog", input.changelogPath, repositoryRoot);
   return {
     repositoryRoot,
+    gitDir,
     backlogAbs,
     changelogAbs,
     backlogRel: relative(repositoryRoot, backlogAbs),
@@ -89,7 +94,7 @@ export async function resolveRepositoryPaths(input: RepositoryPathInput): Promis
   };
 }
 
-async function resolveRepositoryRoot(configured: string, baseDir: string): Promise<string> {
+async function resolveRepositoryRoot(configured: string, baseDir: string): Promise<{ root: string; gitDir: string }> {
   if (!configured) fail("Configured repository path is empty.");
   // Strip trailing separators before the leaf inspection so `alias/` cannot
   // resolve through a symlink that bare `alias` would be rejected for.
@@ -113,8 +118,10 @@ async function resolveRepositoryRoot(configured: string, baseDir: string): Promi
   // Filesystem markers are a pre-filter only: Git itself is the authority
   // on effective top level, git/common dirs and registration, so forged
   // metadata (commondir pointers, core.worktree) cannot redirect operations.
-  await assertGitWorktreeIdentity(repositoryRoot);
-  return repositoryRoot;
+  // The validated git dir is returned for `--git-dir` binding of all
+  // orchestrator Git invocations against this root.
+  const identity = await assertGitWorktreeIdentity(repositoryRoot);
+  return { root: repositoryRoot, gitDir: identity.gitDir };
 }
 
 /**
@@ -206,8 +213,7 @@ async function assertLinkedWorktreeShape(repositoryRoot: string, marker: string,
   } catch {
     fail(`Configured repository path worktree admin dir cannot be resolved: ${repositoryRoot}`);
   }
-  const placement = relative(commondirReal, adminReal).split(sep);
-  if (placement.length !== 2 || placement[0] !== "worktrees" || !placement[1] || placement[1] === "..") {
+  if (!isDirectlyUnderWorktreesFolder(commondirReal, adminReal)) {
     fail(`Configured repository path worktree admin dir is not directly under its commondir worktrees folder (${adminReal}): ${repositoryRoot}`);
   }
   let headInfo;
@@ -296,24 +302,35 @@ function isOutsideRoot(repositoryRoot: string, candidate: string): boolean {
  * Missing components are skipped so the walk still reaches the root.
  */
 async function assertContainedAncestors(kind: string, configured: string, lexical: string, repositoryRoot: string): Promise<void> {
-  let dir = dirname(lexical);
-  for (let depth = 0; depth < 256; depth++) {
-    if (dir === repositoryRoot) return;
-    if (isOutsideRoot(repositoryRoot, dir)) {
-      fail(`Configured ${kind} path escapes the repository root (${repositoryRoot}): ${configured}`);
+  await walkAncestorsSymlinkFree({
+    start: dirname(lexical),
+    stop: repositoryRoot,
+    inspectStop: false,
+    // A record path need not exist yet, so an ancestor that cannot be
+    // stat-ed is skipped rather than rejected; the walk still reaches the root.
+    failOnUnreadable: false,
+    inspect: (dir) => {
+      if (isOutsideRoot(repositoryRoot, dir)) {
+        fail(`Configured ${kind} path escapes the repository root (${repositoryRoot}): ${configured}`);
+      }
+    },
+    fail: (problem, dir) => {
+      switch (problem) {
+        case "symlink":
+          fail(`Configured ${kind} path ancestor is a symlink and is rejected by policy: ${dir}`);
+          break;
+        case "not-directory":
+          fail(`Configured ${kind} path ancestor is not a directory: ${dir}`);
+          break;
+        case "too-deep":
+          fail(`Configured ${kind} path ancestry is too deep to validate: ${lexical}`);
+          break;
+        case "unreadable":
+          // failOnUnreadable is false, so the walker never reports this.
+          fail(`Configured ${kind} path ancestor cannot be inspected: ${dir}`);
+      }
     }
-    let info;
-    try {
-      info = await lstat(dir);
-    } catch {
-      dir = dirname(dir);
-      continue;
-    }
-    if (info.isSymbolicLink()) fail(`Configured ${kind} path ancestor is a symlink and is rejected by policy: ${dir}`);
-    if (!info.isDirectory()) fail(`Configured ${kind} path ancestor is not a directory: ${dir}`);
-    dir = dirname(dir);
-  }
-  fail(`Configured ${kind} path ancestry is too deep to validate: ${lexical}`);
+  });
 }
 
 /**
@@ -433,6 +450,7 @@ export function resolvedPathMismatch(resolved: ResolvedRepositoryPaths, saved: S
 /** Single normalized summary printed before any write-capable execution. */
 export function formatResolvedPaths(paths: ResolvedRepositoryPaths, worktreePath?: string): string {  return [
     `Repository: ${paths.repositoryRoot}`,
+    `GitDir: ${paths.gitDir}`,
     `Backlog: ${paths.backlogAbs} (${paths.backlogRel})`,
     `Changelog: ${paths.changelogAbs} (${paths.changelogRel})`,
     `Worktree: ${worktreePath ?? "not created yet"}`

@@ -22,7 +22,16 @@ export interface GitWorktreeIdentity {
 }
 
 const DISCOVERY_TIMEOUT_MS = 15_000;
+/** `rev-parse` answers are a single short path. */
 const DISCOVERY_OUTPUT_BYTES = 64 * 1024;
+/**
+ * The worktree registry grows with every `git worktree add` against the
+ * shared repository and nothing here prunes it, so the listing needs headroom
+ * far beyond a `rev-parse` answer: exceeding the cap is a hard failure, and
+ * because every issue-worktree validation parses the *whole* list it would
+ * brick the orchestrator outright rather than degrade.
+ */
+const WORKTREE_LIST_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 function fail(message: string): never {
   throw new InvalidRepositoryPathError(message);
@@ -67,18 +76,37 @@ export async function readGitIdentity(cwd: string): Promise<GitWorktreeIdentity>
   return { topLevel, gitDir, commonDir, insideWorkTree: insideRaw === "true" };
 }
 
+/**
+ * True when `adminDir` is a linked worktree's admin dir for `commonDir`, i.e.
+ * it sits directly beneath that common dir's `worktrees/` folder. Shared by
+ * the Git-authoritative identity check and the filesystem pre-filter in
+ * `paths.ts` so the two validators cannot drift apart on what they accept.
+ * Both arguments must already be canonical.
+ */
+export function isDirectlyUnderWorktreesFolder(commonDir: string, adminDir: string): boolean {
+  const placement = relative(commonDir, adminDir).split(sep);
+  return placement.length === 2 && placement[0] === "worktrees" && !!placement[1] && placement[1] !== "..";
+}
+
 export interface WorktreeRecord {
   path: string;
   head: string;
   branch: string | null;
   bare: boolean;
   detached: boolean;
+  /** Standard `locked` field (reason, if any, is not load-bearing). */
+  locked: boolean;
+  /** Standard `prunable` field marking a stale registration. */
+  prunable: boolean;
 }
 
 /**
  * Parse `git worktree list --porcelain -z` exactly: NUL-separated tokens,
  * no line/substring matching, so paths with quoting, spaces or newlines
- * compare correctly. Unknown tokens fail closed.
+ * compare correctly. The standard `locked` and `prunable` fields are accepted
+ * both bare and with a trailing reason (git emits, for example, `prunable
+ * gitdir file points to non-existent location`); genuinely unknown tokens
+ * fail closed.
  */
 export function parseWorktreeListPorcelainZ(output: string): WorktreeRecord[] {
   const records: WorktreeRecord[] = [];
@@ -86,7 +114,7 @@ export function parseWorktreeListPorcelainZ(output: string): WorktreeRecord[] {
   for (const token of output.split(String.fromCharCode(0))) {
     if (!token) continue;
     if (token.startsWith("worktree ")) {
-      current = { path: token.slice("worktree ".length), head: "", branch: null, bare: false, detached: false };
+      current = { path: token.slice("worktree ".length), head: "", branch: null, bare: false, detached: false, locked: false, prunable: false };
       records.push(current);
     } else if (current && token.startsWith("HEAD ")) {
       current.head = token.slice("HEAD ".length);
@@ -96,12 +124,20 @@ export function parseWorktreeListPorcelainZ(output: string): WorktreeRecord[] {
       current.bare = true;
     } else if (current && token === "detached") {
       current.detached = true;
+    } else if (current && (token === "locked" || token.startsWith("locked "))) {
+      current.locked = true;
+    } else if (current && (token === "prunable" || token.startsWith("prunable "))) {
+      current.prunable = true;
     } else {
       fail(`Unrecognized git worktree list entry: ${JSON.stringify(token.slice(0, 120))}`);
     }
   }
   for (const record of records) {
-    if (!record.path || !record.head) fail("Incomplete git worktree list entry.");
+    if (!record.path) fail("Incomplete git worktree list entry.");
+    // Git prints HEAD only for checked-out worktrees; a bare registration is
+    // just `worktree <path>` + `bare`, so requiring HEAD there would reject
+    // every listing taken from a repository with a bare entry.
+    if (!record.bare && !record.head) fail("Incomplete git worktree list entry.");
   }
   return records;
 }
@@ -114,7 +150,7 @@ export async function listRegisteredWorktrees(cwd: string): Promise<string[]> {
       cwd,
       env: discoveryGitEnv(),
       timeoutMs: DISCOVERY_TIMEOUT_MS,
-      maxOutputBytes: DISCOVERY_OUTPUT_BYTES
+      maxOutputBytes: WORKTREE_LIST_OUTPUT_BYTES
     });
     output = result.stdout;
   } catch (error) {
@@ -148,8 +184,7 @@ export async function assertGitWorktreeIdentity(root: string): Promise<GitWorktr
   if (identity.gitDir === ownGitDir && identity.commonDir === ownGitDir) return identity;
   // Linked checkout: the common dir must be a real common directory, i.e.
   // the admin dir sits directly beneath its `worktrees/` folder.
-  const placement = relative(identity.commonDir, identity.gitDir).split(sep);
-  if (placement.length !== 2 || placement[0] !== "worktrees" || !placement[1] || placement[1] === "..") {
+  if (!isDirectlyUnderWorktreesFolder(identity.commonDir, identity.gitDir)) {
     fail(`Git-effective worktree admin dir ${identity.gitDir} is not registered under its common dir ${identity.commonDir}.`);
   }
   const registered = await listRegisteredWorktrees(root);
@@ -183,6 +218,10 @@ export interface IssueWorktreeExpectation {
 export interface ValidatedWorktree {
   /** Canonical worktree path. Every later operation must target exactly this. */
   canonicalWorktree: string;
+  /** Canonical Git admin dir from validation-time identity. Binds orchestrator
+   * Git invocations (`--git-dir`) so a later `.git`-pointer swap cannot
+   * redirect them; refreshed by every re-proof, never cached across one. */
+  gitDir: string;
   /** Canonical common dir shared with the configured repository. */
   commonDir: string;
   /** Directory identity for cheap re-checks: replacement is detected even when the path resolves again. */
@@ -239,5 +278,5 @@ export async function assertIssueWorktree(expectation: IssueWorktreeExpectation)
   if (!registered.includes(canonicalWorktree)) {
     fail(`Git does not list ${canonicalWorktree} as a registered worktree of ${repoRoot}.`);
   }
-  return { canonicalWorktree, commonDir: worktreeIdentity.commonDir, dev: info.dev, ino: info.ino };
+  return { canonicalWorktree, gitDir: worktreeIdentity.gitDir, commonDir: worktreeIdentity.commonDir, dev: info.dev, ino: info.ino };
 }

@@ -542,12 +542,21 @@ A blocked handoff should explain:
   `gitdir` back-pointer to that file. Reference reads are no-follow and capped
   at 4096 bytes. Record files must be readable. Git itself confirms effective
    identity (top level, git/common dirs, worktree registration) in a locked
-   environment; orchestrator Git execution runs with repository-selection
-   variables scrubbed and the validated worktree selected explicitly via
-   `--work-tree`, so validated identity and execution cannot disagree.
+   environment; every orchestrator Git invocation carries the validated
+   binding explicitly (`--git-dir` plus `--work-tree` alongside a scrubbed
+   repository-selection environment), so a swapped `.git` pointer or retained
+   configuration cannot redirect it. The binding is re-proved, never reused
+   blindly: before harness use, before each checkpoint commit, before
+   finalization, again after write-capable final verification, and again
+   before push. Issue worktree creation proves its destination first (the
+   leaf must be absent and the ancestor chain symlink-free): pre-creation
+   failures reject locally with zero GitHub calls, and a worktree this run
+   created but failed to validate is rolled back (registration, branch and
+   directory removed). Standard `locked` and `prunable` worktree-list fields
+   are accepted; unknown fields still fail closed.
    Harness and configured preflight/verification commands run with the same
    scrubbed environment, but their descendant Git invocations do not
-   automatically inherit the orchestrator's worktree selection, and retained
+   automatically inherit the orchestrator's binding, and retained
    non-scrubbed configuration (such as system/global Git config) can still
    affect them. Scrubbing removes repository-selection overrides only; it is
    not a filesystem sandbox. Resume compares

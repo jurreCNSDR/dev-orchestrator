@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, rename, rm, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { assertWorktreeRecordBounds, type WorktreeBinding } from "./paths.js";
+import { InvalidRepositoryPathError, assertWorktreeRecordBounds, type WorktreeBinding } from "./paths.js";
 import { assertPublicHistoryClean } from "./public-history.js";
 import { assertRunning } from "./execution-scope.js";
 import type { ExecutionResult, ReviewFinding, WorkflowRequirements } from "./types.js";
@@ -93,8 +93,10 @@ export async function applyFinalizationRecords(records: Awaited<ReturnType<typeo
   const guard = () => assertWorktreeRecordBounds(records.worktreeBinding, { backlogAbs: records.backlogPath, changelogAbs: records.changelogPath });
   await guard();
   const current = await Promise.all([readFile(records.backlogPath, "utf8"), readFile(records.changelogPath, "utf8")]);
-  if (![records.sourceBacklog, records.backlog].includes(current[0])) throw new Error("Backlog changed during finalization preparation; refusing to overwrite an external edit.");
-  if (![records.sourceChangelog, records.changelog].includes(current[1])) throw new Error("Changelog changed during finalization preparation; refusing to overwrite an external edit.");
+  // External-edit conflicts are boundary violations, not crashes: callers
+  // convert InvalidRepositoryPathError into the standard BLOCKED handoff.
+  if (![records.sourceBacklog, records.backlog].includes(current[0])) throw new InvalidRepositoryPathError("Backlog changed during finalization preparation; refusing to overwrite an external edit.");
+  if (![records.sourceChangelog, records.changelog].includes(current[1])) throw new InvalidRepositoryPathError("Changelog changed during finalization preparation; refusing to overwrite an external edit.");
   await replaceRecordsAtomically([
     { path: records.backlogPath, source: records.sourceBacklog, content: records.backlog },
     { path: records.changelogPath, source: records.sourceChangelog, content: records.changelog }
@@ -105,7 +107,7 @@ export async function validateFinalizationRecords(records: Awaited<ReturnType<ty
   await assertWorktreeRecordBounds(records.worktreeBinding, { backlogAbs: records.backlogPath, changelogAbs: records.changelogPath });
   const [backlog, changelog] = await Promise.all([readFile(records.backlogPath, "utf8"), readFile(records.changelogPath, "utf8")]);
   if (backlog !== records.backlog || changelog !== records.changelog) {
-    throw new Error("Finalization commit does not contain the expected generated backlog and changelog contents.");
+    throw new InvalidRepositoryPathError("Finalization commit does not contain the expected generated backlog and changelog contents.");
   }
 }
 

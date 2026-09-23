@@ -6,9 +6,10 @@
  * identity and transport configuration (user.name/email, credential helpers)
  * but can never allow repository selection to deviate from the validated
  * root. Scrubbed variables are therefore removed in both profiles; the
- * execution profile additionally selects the validated worktree explicitly
- * on every invocation (the `--work-tree` global option outranks retained
- * `core.worktree` configuration, which `-c core.worktree` does not).
+ * execution profile additionally selects the validated worktree and Git
+ * admin dir explicitly on every invocation (the `--work-tree` global option
+ * outranks retained `core.worktree` configuration, and `--git-dir` binds
+ * git-dir discovery; `-c core.worktree` provides neither).
  */
 
 const SCRUB_EXACT = [
@@ -63,19 +64,32 @@ export function discoveryGitEnv(): NodeJS.ProcessEnv {
 /**
  * Environment for orchestrator Git execution. Preserves operator identity
  * and transport configuration; repository selection is pinned per command
- * via {@link worktreePinArgs} instead.
+ * via {@link repoPinArgs} instead.
  */
 export function executionGitEnv(): NodeJS.ProcessEnv {
   return scrubRepositorySelection(process.env);
 }
 
 /**
- * Explicit worktree selection pinning the effective worktree to the validated
- * directory. The `--work-tree` global option outranks retained system, global
- * and local `core.worktree` configuration, so a conflicting setting elsewhere
- * cannot redirect the invocation. (`-c core.worktree=` does not provide this:
- * it loses to local configuration for worktree selection.)
+ * Validated repository-selection binding for one orchestrator Git invocation.
+ * Both values come from Git-authoritative identity at a validation instant
+ * (never re-derived at use time): `worktree` is the canonical worktree top
+ * level, `gitDir` its canonical Git admin dir.
  */
-export function worktreePinArgs(worktree: string): string[] {
-  return [`--work-tree=${worktree}`];
+export interface GitPin {
+  worktree: string;
+  gitDir: string;
+}
+
+/**
+ * Explicit repository selection pinning both the worktree and the Git admin
+ * dir to validated values. `--work-tree` outranks retained system, global
+ * and local `core.worktree` configuration; `--git-dir` additionally binds
+ * Git-directory discovery, so a swapped `.git` pointer cannot redirect the
+ * invocation into another repository. (`-c core.worktree=` provides neither:
+ * it loses to local configuration for worktree selection and leaves git-dir
+ * discovery to mutable metadata.)
+ */
+export function repoPinArgs(pin: GitPin): string[] {
+  return [`--git-dir=${pin.gitDir}`, `--work-tree=${pin.worktree}`];
 }

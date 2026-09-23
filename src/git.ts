@@ -1,104 +1,174 @@
-import { mkdir } from "node:fs/promises";
+import { lstat, mkdir, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { runProcess as execa } from "./process.js";
 import { assertRunning } from "./execution-scope.js";
-import { executionGitEnv, worktreePinArgs } from "./git-env.js";
+import { executionGitEnv, repoPinArgs, type GitPin } from "./git-env.js";
+import { InvalidRepositoryPathError } from "./paths.js";
+import { walkAncestorsSymlinkFree } from "./ancestors.js";
 
 type GitStdio = "inherit" | undefined;
 
-/**
- * Run git with repository selection pinned to `cwd`: the scrubbed
- * environment removes repository-selection override channels and the
- * explicit `--work-tree` option selects the validated worktree even when
- * retained configuration conflicts, so the invocation cannot silently
- * target a different repository than the validated one.
- */
-async function git(cwd: string, args: string[], options: { stdio?: GitStdio; reject?: boolean } = {}) {
-  return execa("git", [...worktreePinArgs(cwd), ...args], { cwd, env: executionGitEnv(), ...options });
+function fail(message: string): never {
+  throw new InvalidRepositoryPathError(message);
 }
 
-export async function isRepositoryClean(repositoryPath: string): Promise<boolean> {
-  const { stdout } = await git(repositoryPath, ["status", "--porcelain"]);
+/**
+ * Run git with repository selection pinned to validated values: the scrubbed
+ * environment removes repository-selection override channels, `--git-dir`
+ * binds git-dir discovery (a swapped `.git` pointer cannot redirect the
+ * invocation), and `--work-tree` selects the validated worktree even when
+ * retained configuration conflicts.
+ */
+async function git(pin: GitPin, args: string[], options: { stdio?: GitStdio; reject?: boolean } = {}) {
+  return execa("git", [...repoPinArgs(pin), ...args], { cwd: pin.worktree, env: executionGitEnv(), ...options });
+}
+
+export async function isRepositoryClean(pin: GitPin): Promise<boolean> {
+  const { stdout } = await git(pin, ["status", "--porcelain"]);
   return !stdout.trim();
 }
 
-export async function ensureCleanRepository(repositoryPath: string): Promise<void> {
-  if (!(await isRepositoryClean(repositoryPath))) {
+export async function ensureCleanRepository(pin: GitPin): Promise<void> {
+  if (!(await isRepositoryClean(pin))) {
     throw new Error("Target repository has uncommitted changes.");
   }
 }
 
+/**
+ * Prove an expected worktree destination is safe to create before any
+ * mutation (including fetch): the leaf must not exist in any form, and the
+ * existing ancestor chain up to (and including) the directory beside the
+ * repository root must be symlink-free directories resolving to themselves.
+ * A symlinked parent would otherwise receive the checkout outside the
+ * intended destination before downstream validation rejects it.
+ * Inputs must be canonical (as produced from a validated repository root):
+ * equivalent-but-uncannonical aliases would fail the ancestor walk.
+ */
+async function assertCreatableWorktreeDestination(worktreePath: string, repositoryRoot: string): Promise<void> {
+  try {
+    await lstat(worktreePath);
+    fail(`Issue worktree destination already exists and will not be overwritten: ${worktreePath}`);
+  } catch (error) {
+    if (error instanceof InvalidRepositoryPathError) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      fail(`Issue worktree destination cannot be inspected: ${worktreePath}`);
+    }
+  }
+  await walkAncestorsSymlinkFree({
+    start: dirname(resolve(worktreePath)),
+    stop: resolve(dirname(repositoryRoot)),
+    inspectStop: true,
+    failOnUnreadable: true,
+    fail: (problem, dir) => {
+      switch (problem) {
+        case "unreadable":
+          fail(`Issue worktree ancestor cannot be inspected: ${dir}`);
+          break;
+        case "symlink":
+          fail(`Issue worktree ancestor is a symlink and is rejected by policy: ${dir}`);
+          break;
+        case "not-directory":
+          fail(`Issue worktree ancestor is not a directory: ${dir}`);
+          break;
+        case "too-deep":
+          fail(`Issue worktree destination ancestry is too deep to validate: ${worktreePath}`);
+      }
+    }
+  });
+}
+
 export async function createIssueWorktree(input: {
-  repositoryPath: string;
+  pin: GitPin;
   baseBranch: string;
   branch: string;
   worktreePath: string;
 }): Promise<void> {
-  await ensureCleanRepository(input.repositoryPath);
-  await git(input.repositoryPath, ["fetch", "origin", input.baseBranch], { stdio: "inherit" });
+  // Destination first: no fetch, directory or registration may precede proof
+  // that the checkout cannot land outside the intended destination.
+  await assertCreatableWorktreeDestination(input.worktreePath, input.pin.worktree);
+  await ensureCleanRepository(input.pin);
+  await git(input.pin, ["fetch", "origin", input.baseBranch], { stdio: "inherit" });
   assertRunning();
   await mkdir(dirname(resolve(input.worktreePath)), { recursive: true });
-  await git(input.repositoryPath, ["worktree", "add", "-b", input.branch, input.worktreePath, `origin/${input.baseBranch}`], {
+  await git(input.pin, ["worktree", "add", "-b", input.branch, input.worktreePath, `origin/${input.baseBranch}`], {
     stdio: "inherit"
   });
 }
 
-export async function diffAgainstBase(cwd: string, baseBranch: string): Promise<string> {
-  const { stdout } = await git(cwd, ["diff", `origin/${baseBranch}`]);
+/**
+ * Best-effort rollback of a worktree this run created but failed to validate:
+ * remove the registration, delete the created branch, and remove the stray
+ * directory. Never throws: rollback failure must not mask the original
+ * validation error. Only ever called for worktrees/branches this run created.
+ */
+export async function removeCreatedWorktree(input: { pin: GitPin; branch: string; worktreePath: string }): Promise<void> {
+  assertRunning();
+  await git(input.pin, ["worktree", "remove", "--force", input.worktreePath], { reject: false });
+  assertRunning();
+  await git(input.pin, ["branch", "-D", input.branch], { reject: false });
+  try {
+    await rm(resolve(input.worktreePath), { recursive: true, force: true });
+  } catch {
+    // Stray-directory cleanup is opportunistic only.
+  }
+}
+
+export async function diffAgainstBase(pin: GitPin, baseBranch: string): Promise<string> {
+  const { stdout } = await git(pin, ["diff", `origin/${baseBranch}`]);
   return stdout;
 }
 
-export async function diffBetween(cwd: string, fromRef: string, toRef = "HEAD"): Promise<string> {
-  const { stdout } = await git(cwd, ["diff", fromRef, toRef]);
+export async function diffBetween(pin: GitPin, fromRef: string, toRef = "HEAD"): Promise<string> {
+  const { stdout } = await git(pin, ["diff", fromRef, toRef]);
   return stdout;
 }
 
-export async function changedFilesBetween(cwd: string, fromRef: string, toRef = "HEAD"): Promise<string[]> {
-  const { stdout } = await git(cwd, ["diff", "--name-only", fromRef, toRef]);
+export async function changedFilesBetween(pin: GitPin, fromRef: string, toRef = "HEAD"): Promise<string[]> {
+  const { stdout } = await git(pin, ["diff", "--name-only", fromRef, toRef]);
   return stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 }
 
-export async function headSha(cwd: string): Promise<string> {
-  const { stdout } = await git(cwd, ["rev-parse", "HEAD"]);
+export async function headSha(pin: GitPin): Promise<string> {
+  const { stdout } = await git(pin, ["rev-parse", "HEAD"]);
   return stdout.trim();
 }
 
-export async function parentSha(cwd: string, commit = "HEAD"): Promise<string | null> {
-  const { stdout } = await git(cwd, ["rev-parse", `${commit}^`], { reject: false });
+export async function parentSha(pin: GitPin, commit = "HEAD"): Promise<string | null> {
+  const { stdout } = await git(pin, ["rev-parse", `${commit}^`], { reject: false });
   return stdout.trim() || null;
 }
 
-export async function workingTreeFiles(cwd: string): Promise<string[]> {
-  const { stdout } = await git(cwd, ["status", "--porcelain", "--untracked-files=all"]);
+export async function workingTreeFiles(pin: GitPin): Promise<string[]> {
+  const { stdout } = await git(pin, ["status", "--porcelain", "--untracked-files=all"]);
   return stdout.split(/\r?\n/).map((line) => line.slice(3).trim()).filter(Boolean);
 }
 
-export async function fileAtCommit(cwd: string, commit: string, path: string): Promise<string> {
-  const { stdout } = await git(cwd, ["show", `${commit}:${path}`]);
+export async function fileAtCommit(pin: GitPin, commit: string, path: string): Promise<string> {
+  const { stdout } = await git(pin, ["show", `${commit}:${path}`]);
   return stdout;
 }
 
-export async function commitAll(cwd: string, message: string): Promise<string> {
-  await git(cwd, ["add", "-A"], { stdio: "inherit" });
-  const { stdout } = await git(cwd, ["status", "--porcelain"]);
+export async function commitAll(pin: GitPin, message: string): Promise<string> {
+  await git(pin, ["add", "-A"], { stdio: "inherit" });
+  const { stdout } = await git(pin, ["status", "--porcelain"]);
   if (!stdout.trim()) throw new Error("No changes to commit.");
-  await git(cwd, ["commit", "-m", message], { stdio: "inherit" });
-  return headSha(cwd);
+  await git(pin, ["commit", "-m", message], { stdio: "inherit" });
+  return headSha(pin);
 }
 
-export async function pushBranch(cwd: string, branch: string): Promise<void> {
-  await git(cwd, ["push", "-u", "origin", branch], { stdio: "inherit" });
+export async function pushBranch(pin: GitPin, branch: string): Promise<void> {
+  await git(pin, ["push", "-u", "origin", branch], { stdio: "inherit" });
 }
 
 export interface GitOperations {
-  isRepositoryClean(cwd: string): Promise<boolean>;
-  changedFilesBetween(cwd: string, fromRef: string, toRef?: string): Promise<string[]>;
-  workingTreeFiles(cwd: string): Promise<string[]>;
-  headSha(cwd: string): Promise<string>;
-  parentSha(cwd: string, commit?: string): Promise<string | null>;
-  fileAtCommit(cwd: string, commit: string, path: string): Promise<string>;
-  commitAll(cwd: string, message: string): Promise<string>;
-  pushBranch(cwd: string, branch: string): Promise<void>;
+  isRepositoryClean(pin: GitPin): Promise<boolean>;
+  changedFilesBetween(pin: GitPin, fromRef: string, toRef?: string): Promise<string[]>;
+  workingTreeFiles(pin: GitPin): Promise<string[]>;
+  headSha(pin: GitPin): Promise<string>;
+  parentSha(pin: GitPin, commit?: string): Promise<string | null>;
+  fileAtCommit(pin: GitPin, commit: string, path: string): Promise<string>;
+  commitAll(pin: GitPin, message: string): Promise<string>;
+  pushBranch(pin: GitPin, branch: string): Promise<void>;
 }
 
 export const productionGitOperations: GitOperations = {

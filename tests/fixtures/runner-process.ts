@@ -1,6 +1,7 @@
 import { WorkflowRunner } from "../../src/runner.js";
 import { currentExecution } from "../../src/execution-scope.js";
 import { runProcess } from "../../src/process.js";
+import { join } from "node:path";
 import { headSha } from "../../src/git.js";
 import { CodexCliHarness } from "../../src/harness.js";
 import type { GitHubPort } from "../../src/github.js";
@@ -19,7 +20,7 @@ const github: GitHubPort = {
     if (behavior === "process") {
       await runProcess(process.execPath, ["-e", "process.on('SIGTERM',()=>{});console.log('CHILD_READY');setInterval(()=>{},1000)"], { cwd: root!, stdio: "inherit" });
     } else if (behavior === "git") {
-      await headSha(root!);
+      await headSha({ worktree: root!, gitDir: join(root!, ".git") });
     } else if (behavior === "harness") {
       await new CodexCliHarness().plan(root!, "fixture", { budgetClass: "balanced", reasoningEffort: "medium" });
     } else if (behavior === "uncertain") {

@@ -1,7 +1,8 @@
 import { runBoundedCommand } from "./command-runner.js";
 import type { OrchestratorConfig } from "./config.js";
 import type { GitHubIssue, GitHubPort } from "./github.js";
-import { isRepositoryClean } from "./git.js";
+import type { GitPin } from "./git-env.js";
+import type { GitOperations } from "./git.js";
 import type { IssueExecutionPolicy } from "./types.js";
 
 export interface PreflightResult {
@@ -15,6 +16,9 @@ export async function runPreflight(input: {
   github: GitHubPort;
   issue: GitHubIssue;
   policy: IssueExecutionPolicy;
+  /** Validated base-repository pin: preflight reads must target it. */
+  pin: GitPin;
+  git: Pick<GitOperations, "isRepositoryClean">;
 }): Promise<PreflightResult> {
   const blockers: string[] = [];
   const evidence: string[] = [];
@@ -23,7 +27,7 @@ export async function runPreflight(input: {
     blockers.push(`Issue #${input.issue.number} is ${input.issue.state}, not open.`);
   }
 
-  if (!(await isRepositoryClean(input.config.repositoryPath))) {
+  if (!(await input.git.isRepositoryClean(input.pin))) {
     blockers.push("Target repository has uncommitted changes.");
   } else {
     evidence.push("Target repository working tree is clean.");
