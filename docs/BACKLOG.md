@@ -404,6 +404,7 @@ Workers are replaceable execution capacity. Workflow authority and durable state
 ## Planned tickets — not GitHub issues yet
 
 - [ ] Record repo-specific role outcomes such as first-pass verification, review defect rate, remediation cycles, cost, context use and execution time.
+- [ ] Define an optional structured decision/outcome telemetry export for research use (for example bounded decision context, prediction, later observed outcome and label provenance) without treating model output as ground truth; keep it opt-in, privacy-aware and separate from operational logs/raw prompts.
 - [ ] Build a sanitized historical task/evidence corpus from completed runs without depending on raw private chain-of-thought transcripts.
 - [ ] Add `eval` tooling that replays representative bounded repository tasks against candidate model/harness routes.
 - [ ] Define pass thresholds per workflow role/capability class rather than one global model score.
