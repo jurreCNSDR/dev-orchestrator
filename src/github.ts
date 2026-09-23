@@ -1,4 +1,5 @@
 import { Octokit } from "@octokit/rest";
+import { assertRunning, currentExecution, interruptibleSleep, RunCancelledError } from "./execution-scope.js";
 
 export interface GitHubIssue {
   number: number;
@@ -10,9 +11,9 @@ export interface GitHubIssue {
 export interface GitHubPort {
   getIssue(issueNumber: number): Promise<GitHubIssue>;
   updateIssue?(issueNumber: number, input: { body: string }): Promise<void>;
-  comment(issueNumber: number, body: string): Promise<void>;
-  latestDecision(issueNumber: number, sinceIso?: string): Promise<string | null>;
-  findOpenPullRequestForIssue(issueNumber: number): Promise<{ number: number; url: string } | null>;
+  comment(issueNumber: number, body: string): Promise<CommentReference | void>;
+  latestDecision(issueNumber: number, sinceIso?: string, requestId?: number): Promise<string | null>;
+  findOpenPullRequestForIssue(issueNumber: number, expected?: PullRequestTarget): Promise<{ number: number; url: string } | null>;
   createPullRequest(input: {
     title: string;
     head: string;
@@ -20,6 +21,12 @@ export interface GitHubPort {
     body: string;
   }): Promise<{ number: number; url: string }>;
 }
+
+export interface CommentReference { id: number; createdAt: string }
+export interface PullRequestTarget { head: string; base: string }
+
+/** Safe, bounded diagnostic: never persist Octokit's raw response/body/headers. */
+export class GitHubRequestError extends Error {}
 
 export interface GitHubLimits {
   perPage: number;
@@ -54,6 +61,7 @@ export class GitHubTruncatedError extends Error {
 }
 
 interface IssueCommentShape {
+  id?: number;
   user?: { login?: string } | null;
   body?: string | null;
   created_at?: string;
@@ -62,7 +70,8 @@ interface IssueCommentShape {
 interface PullShape {
   number: number;
   html_url: string;
-  head: { ref: string };
+  head: { ref: string; repo?: { full_name: string } | null };
+  base?: { ref: string; repo?: { full_name: string } | null };
   body?: string | null;
 }
 
@@ -76,8 +85,12 @@ interface PullShape {
 export function selectDecisionComment(
   comments: IssueCommentShape[],
   owner: string,
-  sinceIso?: string
+  sinceIso?: string,
+  requestId?: number
 ): string | null {
+  // `since` filters UPDATED timestamps at GitHub. Edited historical comments
+  // must never replace the durable request boundary or replay an old answer.
+  if (requestId !== undefined) comments = comments.filter((comment) => comment.id !== undefined && comment.id >= requestId);
   // Anchor replies to the latest owner-authored decision request. This is more
   // robust than relying only on local state timestamps: a process may refresh
   // local metadata after the owner already replied from their phone.
@@ -85,11 +98,11 @@ export function selectDecisionComment(
     .filter((comment) => comment.user?.login === owner)
     .filter((comment) => (comment.body ?? "").trim().toLowerCase().startsWith("## owner decision required"))
     .at(-1);
-  const threshold = latestRequest?.created_at ?? sinceIso;
+  const threshold = Math.max(Date.parse(latestRequest?.created_at ?? "") || 0, Date.parse(sinceIso ?? "") || 0);
 
   const candidates = comments
     .filter((comment) => comment.user?.login === owner)
-    .filter((comment) => !threshold || new Date(comment.created_at ?? 0) > new Date(threshold))
+    .filter((comment) => !threshold || Date.parse(comment.created_at ?? "") > threshold)
     .map((comment) => (comment.body ?? "").trim())
     .filter((body) => body.toLowerCase().startsWith("/decision "));
 
@@ -98,9 +111,8 @@ export function selectDecisionComment(
 }
 
 /**
- * Pure open-PR matching over an already-fetched PR page. A PR is reused only
- * on an exact issue/branch-safe match: the issue branch prefix or an explicit
- * close/fix/resolve reference to this exact issue number.
+ * Broad preflight conflict detection. Publication additionally requires the
+ * exact repository/head/base; an issue reference alone cannot authorize reuse.
  */
 export function matchOpenPullRequestForIssue(
   pulls: PullShape[],
@@ -132,7 +144,11 @@ export class GitHubClient implements GitHubPort {
     this.repo = repo;
     this.octokit = dependencies?.octokit ?? new Octokit({ auth: token });
     this.limits = { ...DEFAULT_GITHUB_LIMITS, ...limits };
-    this.sleep = dependencies?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    for (const [key, min, max] of [["perPage", 1, 100], ["maxPages", 1, 10], ["maxRetries", 0, 5], ["baseDelayMs", 0, 30_000]] as const) {
+      const value = this.limits[key];
+      if (!Number.isInteger(value) || value < min || value > max) throw new Error(`Invalid GitHub limit ${key}; expected ${min}..${max}.`);
+    }
+    this.sleep = dependencies?.sleep ?? interruptibleSleep;
   }
 
   async getIssue(issueNumber: number): Promise<GitHubIssue> {
@@ -140,7 +156,8 @@ export class GitHubClient implements GitHubPort {
       this.octokit.issues.get({
         owner: this.owner,
         repo: this.repo,
-        issue_number: issueNumber
+        issue_number: issueNumber,
+        request: this.requestOptions()
       })
     );
     if ("pull_request" in data) throw new Error(`#${issueNumber} is a pull request, not an issue.`);
@@ -152,15 +169,17 @@ export class GitHubClient implements GitHubPort {
     };
   }
 
-  async comment(issueNumber: number, body: string): Promise<void> {
-    await this.withRetry(`comment #${issueNumber}`, () =>
+  async comment(issueNumber: number, body: string): Promise<CommentReference> {
+    const { data } = await this.withRetry(`comment #${issueNumber}`, () =>
       this.octokit.issues.createComment({
         owner: this.owner,
         repo: this.repo,
         issue_number: issueNumber,
-        body
-      })
+        body,
+        request: this.requestOptions()
+      }), false
     );
+    return { id: data.id, createdAt: data.created_at };
   }
 
   async updateIssue(issueNumber: number, input: { body: string }): Promise<void> {
@@ -169,12 +188,13 @@ export class GitHubClient implements GitHubPort {
         owner: this.owner,
         repo: this.repo,
         issue_number: issueNumber,
-        body: input.body
-      })
+        body: input.body,
+        request: this.requestOptions()
+      }), false
     );
   }
 
-  async latestDecision(issueNumber: number, sinceIso?: string): Promise<string | null> {
+  async latestDecision(issueNumber: number, sinceIso?: string, requestId?: number): Promise<string | null> {
     const comments: IssueCommentShape[] = [];
     // The examined window is capped at maxPages x perPage. A full trailing
     // page is followed by one existence probe: an empty probe proves nothing
@@ -189,7 +209,10 @@ export class GitHubClient implements GitHubPort {
           issue_number: issueNumber,
           per_page: this.limits.perPage,
           page,
-          ...(sinceIso ? { since: sinceIso } : {})
+          // Include the request's second regardless of the API's boundary
+          // precision. Selection still uses the exact durable boundary.
+          ...(sinceIso ? { since: new Date(Date.parse(sinceIso) - 1000).toISOString() } : {}),
+          request: this.requestOptions()
         })
       );
       if (page > this.limits.maxPages) {
@@ -198,16 +221,16 @@ export class GitHubClient implements GitHubPort {
         if (data.length > 0) {
           throw new GitHubTruncatedError(`latestDecision #${issueNumber}`, comments.length, this.limits);
         }
-        return selectDecisionComment(comments, this.owner, sinceIso);
+        return selectDecisionComment(comments, this.owner, sinceIso, requestId);
       }
       comments.push(...data);
       if (data.length < this.limits.perPage) {
-        return selectDecisionComment(comments, this.owner, sinceIso);
+        return selectDecisionComment(comments, this.owner, sinceIso, requestId);
       }
     }
   }
 
-  async findOpenPullRequestForIssue(issueNumber: number): Promise<{ number: number; url: string } | null> {
+  async findOpenPullRequestForIssue(issueNumber: number, expected?: PullRequestTarget): Promise<{ number: number; url: string } | null> {
     // Deliberately list-based (not search): the search index is eventually
     // consistent and could miss a just-created PR, causing duplicates. Pages
     // are checked incrementally so an early match avoids further requests,
@@ -222,13 +245,27 @@ export class GitHubClient implements GitHubPort {
           repo: this.repo,
           state: "open",
           per_page: this.limits.perPage,
-          page
+          page,
+          request: this.requestOptions()
         })
       );
-      // An exact branch/body match is safe to return wherever it is found;
-      // the cap only guards the no-match answer against missed PRs.
-      const match = matchOpenPullRequestForIssue(data, issueNumber);
-      if (match) return match;
+      // The cap guards the no-match answer against missed PRs. A known
+      // preflight conflict or an exact publication target can exit early.
+      if (!expected) {
+        const match = matchOpenPullRequestForIssue(data, issueNumber);
+        if (match) return match;
+      } else {
+        // Broad issue references identify preflight conflicts, not publication
+        // evidence. Reuse requires this run's exact repository/head/base.
+        for (const pull of data) {
+          const exact = pull.head.ref === expected.head && pull.head.repo?.full_name === `${this.owner}/${this.repo}` &&
+            pull.base.ref === expected.base && pull.base.repo.full_name === `${this.owner}/${this.repo}`;
+          if (exact) return { number: pull.number, url: pull.html_url };
+          if (pull.head.ref === expected.head || matchOpenPullRequestForIssue([pull], issueNumber)) {
+            throw new GitHubRequestError(`GitHub PR #${pull.number} conflicts with issue #${issueNumber}; it does not match this run's repository/head/base. Inspect before publication.`);
+          }
+        }
+      }
       if (page > this.limits.maxPages) {
         if (data.length > 0) {
           throw new GitHubTruncatedError(`findOpenPullRequest #${issueNumber}`, this.limits.maxPages * this.limits.perPage, this.limits);
@@ -252,10 +289,17 @@ export class GitHubClient implements GitHubPort {
         title: input.title,
         head: input.head,
         base: input.base,
-        body: input.body
-      })
+        body: input.body,
+        request: this.requestOptions()
+      }), false
     );
     return { number: data.number, url: data.html_url };
+  }
+
+  private requestOptions() {
+    const cancellation = currentExecution()?.controller.signal;
+    const timeout = AbortSignal.timeout(30_000);
+    return { signal: cancellation ? AbortSignal.any([cancellation, timeout]) : timeout };
   }
 
   /**
@@ -265,27 +309,41 @@ export class GitHubClient implements GitHubPort {
    * Exhaustion throws with the operation label and attempt count so the
    * blocker/status surface stays diagnosable.
    */
-  private async withRetry<T>(label: string, attempt: () => Promise<T>): Promise<T> {
-    const maxAttempts = 1 + Math.max(0, this.limits.maxRetries);
+  private async withRetry<T>(label: string, attempt: () => Promise<T>, readOnly = true): Promise<T> {
+    // Writes may have succeeded remotely. Never replay a POST/PATCH on an
+    // ambiguous response; publication reconciles on resume before creating.
+    const maxAttempts = readOnly ? 1 + Math.max(0, this.limits.maxRetries) : 1;
     let lastError: unknown;
+    let attempts = 0;
+    let waitedMs = 0;
     for (let index = 1; index <= maxAttempts; index += 1) {
+      assertRunning();
+      attempts = index;
       try {
-        return await attempt();
+        const result = await attempt();
+        assertRunning();
+        return result;
       } catch (error) {
+        assertRunning();
+        if (error instanceof RunCancelledError) throw error;
         lastError = error;
         if (!isRetryableGitHubError(error) || index === maxAttempts) break;
-        const backoff = this.limits.baseDelayMs * 2 ** (index - 1) + Math.floor(Math.random() * 250);
+        const backoff = Math.max(this.limits.baseDelayMs * 2 ** (index - 1) + Math.floor(Math.random() * 250), retryAfterMs(error));
+        // Bound total sleep, but never violate a server cooldown to fit it.
+        if (waitedMs + backoff > 60_000) break;
+        waitedMs += backoff;
         await this.sleep(backoff);
       }
     }
-    const detail = lastError instanceof Error ? lastError.message : String(lastError);
-    const rateHint = isRateLimitError(lastError) ? " (rate-limited; retry later or check quota)" : "";
-    throw new Error(`GitHub API ${label} failed after ${maxAttempts} attempt(s)${rateHint}: ${detail}`);
+    const status = requestStatus(lastError);
+    const detail = isRateLimitError(lastError) ? "rate-limited; retry later or check quota" :
+      status === 401 || status === 403 ? "authentication/permission failure" : status ? `HTTP ${status}` : "network/transport failure";
+    throw new GitHubRequestError(`GitHub API ${label} failed after ${attempts} attempt(s): ${detail}.${readOnly ? "" : " Write outcome may be ambiguous; inspect/reconcile before retrying."}`);
   }
 }
 
 function requestStatus(error: unknown): number | undefined {
-  const status = (error as { status?: unknown }).status;
+  const status = (error as { status?: unknown } | null)?.status;
   return typeof status === "number" ? status : undefined;
 }
 
@@ -293,7 +351,25 @@ function isRateLimitError(error: unknown): boolean {
   if (requestStatus(error) === 429) return true;
   if (requestStatus(error) !== 403) return false;
   const message = error instanceof Error ? error.message : String(error);
-  return /rate limit/i.test(message);
+  return /rate limit|secondary rate|abuse detection/i.test(message) || responseHeaders(error)["x-ratelimit-remaining"] === "0";
+}
+
+function responseHeaders(error: unknown): Record<string, string | undefined> {
+  return (error as { response?: { headers?: Record<string, string> } } | null)?.response?.headers ?? {};
+}
+
+function retryAfterMs(error: unknown): number {
+  const headers = responseHeaders(error);
+  const retry = headers["retry-after"];
+  if (retry !== undefined) {
+    const ms = /^\d+(?:\.\d+)?$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
+    if (Number.isFinite(ms)) return Math.max(0, ms);
+  }
+  if (headers["x-ratelimit-remaining"] === "0" && headers["x-ratelimit-reset"]) {
+    const ms = Number(headers["x-ratelimit-reset"]) * 1000 - Date.now();
+    if (Number.isFinite(ms)) return Math.max(0, ms);
+  }
+  return isRateLimitError(error) ? 60_000 : 0;
 }
 
 function isRetryableGitHubError(error: unknown): boolean {

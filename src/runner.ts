@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { ExecutionScope, assertRunning, assertSupportedPlatform, guardOperations, interruptibleSleep as sleep, withinExecution, RunCancelledError } from "./execution-scope.js";
 import type { OrchestratorConfig } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
-import { GitHubClient, GitHubTruncatedError, DEFAULT_GITHUB_LIMITS, type GitHubIssue, type GitHubPort } from "./github.js";
+import { GitHubClient, GitHubRequestError, GitHubTruncatedError, DEFAULT_GITHUB_LIMITS, type GitHubIssue, type GitHubPort } from "./github.js";
 import { CodexCliHarness, type CodingHarness } from "./harness.js";
 import { StateStore } from "./state.js";
 import {
@@ -228,14 +228,13 @@ export class WorkflowRunner {
     const merged = mergePolicyFloor(state.policy, compileIssueExecutionPolicy(issue.body, this.config));
     state = {
       ...state,
-      state: merged.strengthened && state.state === "WAITING_FOR_OWNER" ? "PLANNING" : state.state,
+      state: state.pendingDecision ? "WAITING_FOR_OWNER" : state.state,
       policy: merged.policy,
       ...(merged.strengthened ? {
         plan: undefined,
         reviews: [],
         specialVerifications: [],
         reviewedSha: undefined,
-        pendingDecision: undefined,
         pendingRemediationFindings: undefined,
         pendingRemediationSource: undefined
       } : {}),
@@ -271,21 +270,9 @@ export class WorkflowRunner {
     }
 
     if (state.state === "WAITING_FOR_OWNER") {
-      let answer: string | null;
-      try {
-        answer = await this.github.latestDecision(issue.number, state.updatedAt);
-      } catch (error) {
-        if (!(error instanceof GitHubTruncatedError)) throw error;
-        await this.block(state, issue, `Owner-decision lookup hit the bounded GitHub window and stopped instead of guessing: ${error.message} Resume retries with a narrower window, or raise githubLimits.maxPages.`);
-        return;
-      }
-      if (!answer) {
-        if (!options.watch) throw new Error("No owner `/decision ...` reply found on the issue yet.");
-        const waited = await this.waitForDecision(state, options.pollSeconds ?? 30);
-        state = await this.recordOwnerDecision(state, waited);
-      } else {
-        state = await this.recordOwnerDecision(state, answer);
-      }
+      const answer = await this.waitForDecision(state, options);
+      if (!answer) throw new Error("No owner `/decision ...` reply found on the issue yet.");
+      state = await this.recordOwnerDecision(state, answer);
     }
 
     if (!state.plan) {
@@ -327,6 +314,7 @@ export class WorkflowRunner {
   }
 
   private async continueWorkflow(state: RunState, issue: GitHubIssue, options: RunnerOptions, pin: GitPin): Promise<void> {
+    if (state.pendingDecision) throw new GitHubRequestError("Unanswered owner decision prevents write-capable execution. Resume the owner gate first.");
     state = await this.ensureWorktree(state, issue, pin);
     if (state.state === "BLOCKED") return;
     if (state.state === "FINALIZING") {
@@ -939,14 +927,9 @@ export class WorkflowRunner {
     }
     await this.git.pushBranch(pin, state.branch);
     const findings = currentFindings(state, state.reviewedSha!);
-    let existingPr: { number: number; url: string } | null;
-    try {
-      existingPr = await this.github.findOpenPullRequestForIssue(issue.number);
-    } catch (error) {
-      if (!(error instanceof GitHubTruncatedError)) throw error;
-      await this.block(state, issue, `PR reconciliation hit the bounded GitHub window and stopped instead of guessing: ${error.message}`);
-      return;
-    }
+    // Failure keeps FINALIZING intact: resume must reconcile publication, not
+    // return to implementation/preflight and lose the final SHA boundary.
+    const existingPr = await this.github.findOpenPullRequestForIssue(issue.number, { head: state.branch, base: this.config.baseBranch });
     const pr = existingPr ?? await this.github.createPullRequest({
       title: issue.title,
       head: state.branch,
@@ -964,9 +947,9 @@ export class WorkflowRunner {
     decision: OwnerDecisionRequest,
     options: RunnerOptions
   ): Promise<RunState | null> {
-    state = { ...state, pendingDecision: decision, updatedAt: new Date().toISOString() };
+    state = { ...state, pendingDecision: decision, pendingDecisionComment: undefined, updatedAt: new Date().toISOString() };
     state = await this.stateStore.transition(state, "WAITING_FOR_OWNER");
-    await this.github.comment(
+    const request = await this.github.comment(
       issue.number,
       [
         "## Owner decision required",
@@ -983,10 +966,13 @@ export class WorkflowRunner {
         "Reply from the repository-owner account with `/decision <your answer>` to continue."
       ].filter(Boolean).join("\n")
     );
+    if (!request) throw new GitHubRequestError("Owner request was not acknowledged with a comment identity. Inspect the GitHub request and start a fresh run; the owner gate remains closed.");
+    state = { ...state, pendingDecisionComment: request };
+    await this.stateStore.save(state);
 
     if (!options.watch) return null;
-    const answer = await this.waitForDecision(state, options.pollSeconds ?? 30);
-    return this.recordOwnerDecision(state, answer);
+    const answer = await this.waitForDecision(state, options);
+    return answer ? this.recordOwnerDecision(state, answer) : null;
   }
 
   private async recordOwnerDecision(state: RunState, answer: string): Promise<RunState> {
@@ -1001,30 +987,26 @@ export class WorkflowRunner {
       state: state.execution ? "IMPLEMENTING" : "PLANNING",
       ownerDecisions: [...state.ownerDecisions, decision],
       pendingDecision: undefined,
+      pendingDecisionComment: undefined,
+      blockedReason: undefined,
       updatedAt: new Date().toISOString()
     };
     await this.stateStore.save(updated);
     return updated;
   }
 
-  private async waitForDecision(state: RunState, pollSeconds: number): Promise<string> {
+  private async waitForDecision(state: RunState, options: RunnerOptions): Promise<string | null> {
     console.log(`Waiting for repository-owner /decision reply on issue #${state.issueNumber}...`);
-    // Advance the `since` cursor after every empty poll so each request
-    // fetches only new comments instead of re-scanning full history.
-    let cursor = state.updatedAt;
+    const request = state.pendingDecisionComment;
+    if (!request) throw new GitHubRequestError("Pending owner decision has no durable GitHub request identity (legacy or ambiguous comment write). Inspect the request and start a fresh run; implementation remains blocked.");
+    // Reuse the durable request boundary, not local updatedAt or response time.
+    // Keeping this bounded window stable avoids gaps, replay and clock-skew
+    // guesses. One polling entry point avoids the duplicate resume/watch read.
     while (true) {
-      let decision: string | null;
-      try {
-        decision = await this.github.latestDecision(state.issueNumber, cursor);
-      } catch (error) {
-        if (!(error instanceof GitHubTruncatedError)) throw error;
-        const reason = `Owner-decision lookup hit the bounded GitHub window and stopped instead of guessing: ${error.message}`;
-        await this.block(state, { number: state.issueNumber }, reason);
-        throw new Error(`${reason} The run is BLOCKED; resume retries with a narrower window.`);
-      }
+      const decision = await this.github.latestDecision(state.issueNumber, request.createdAt, request.id);
       if (decision) return decision;
-      cursor = new Date().toISOString();
-      await sleep(pollSeconds * 1000);
+      if (!options.watch) return null;
+      await sleep((options.pollSeconds ?? 30) * 1000);
     }
   }
 
@@ -1052,7 +1034,18 @@ export class WorkflowRunner {
     };
     process.on("SIGINT", cancel);
     process.on("SIGTERM", cancel);
-    const task = withinExecution(scope, async () => { const result = await work(); assertRunning(); return result; });
+    const task = withinExecution(scope, async () => {
+      try { const result = await work(); assertRunning(); return result; }
+      catch (error) {
+        if (error instanceof GitHubRequestError || error instanceof GitHubTruncatedError) {
+          const state = await this.stateStore.load();
+          if (state && !isFinished(state.state)) {
+            await this.stateStore.save({ ...state, lastGitHubFailure: error.message });
+          }
+        }
+        throw error;
+      }
+    });
     const settled = task.then(() => true, () => true);
     const outcome = await Promise.race([task, interruption.then(() => { throw new RunCancelledError(); })])
       .then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));

@@ -24,6 +24,7 @@ export function formatRunStatus(state: RunState): string {
     `Retries/remediation: ${state.reviewCycle} review, ${state.verificationRemediationCycle} verification`,
     `Owner decision: ${decisionSummary(state)}`,
     `Blocker: ${state.blockedReason ?? "none"}`,
+    `Last GitHub failure: ${state.lastGitHubFailure ?? "none"}`,
     `Pull request: ${state.pullRequest ? `#${state.pullRequest.number} ${state.pullRequest.url}` : "not published"}`,
     `Recommended next action: ${nextAction(state)}`
   ];

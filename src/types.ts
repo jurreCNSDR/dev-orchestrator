@@ -228,9 +228,12 @@ export interface RunState {
   requiredSpecialVerifications?: SpecialVerificationKind[];
   ownerDecisions: OwnerDecisionRecord[];
   pendingDecision?: OwnerDecisionRequest;
+  /** GitHub's durable request identity, never an operational/poll timestamp. */
+  pendingDecisionComment?: { id: number; createdAt: string };
   pendingRemediationFindings?: ReviewFinding[];
   pendingRemediationSource?: "verification" | "review";
   blockedReason?: string;
+  lastGitHubFailure?: string;
   pullRequest?: { number: number; url: string };
   createdAt: string;
   updatedAt: string;

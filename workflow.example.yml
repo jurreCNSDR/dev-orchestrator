@@ -52,10 +52,12 @@ commandLimits:
   timeoutMs: 120000
   maxOutputBytes: 262144
 
-# Bounded GitHub API usage: lookups fetch at most maxPages pages of perPage
-# items (early exit on match), pass `since` to narrow decision polls, and
-# retry rate-limit/server/network failures at most maxRetries times with
-# exponential backoff from baseDelayMs. Truncation blocks instead of guessing.
+# Lookups fetch at most maxPages + 1 pages (the last is an existence probe).
+# Decision polls use the persisted request ID/time, never a moving local clock.
+# Safe reads retry at most maxRetries times, respecting server cooldowns, with
+# exponential backoff from baseDelayMs (60s cumulative sleep / 30s per request).
+# Mutations are not automatically retried. Truncation stops without guessing;
+# owner/publication lookup failures retain their recovery stage and status.
 githubLimits:
   perPage: 100
   maxPages: 3

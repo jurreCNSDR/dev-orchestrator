@@ -157,6 +157,24 @@ Backlog order is relevant only for backlog mode. Explicit `run <issue>` does not
 
 GitHub is an adapter/control surface, not the workflow engine.
 
+GitHub reads use bounded pagination (`githubLimits`, default 3 × 100 items,
+plus at most one full existence-probe page). Incomplete no-match results fail
+closed. PR preflight retains broad issue-reference conflict detection;
+publication reuse additionally requires the run's exact head repository/ref
+and configured base repository/ref. Finalization always reads fresh PR state;
+preflight absence is never cached across that boundary. Resume/watch uses one
+polling entry point, and preflight fetches each dependency at most once.
+
+Read retries are bounded (default three retries), cancellation-aware, and respect
+GitHub retry/reset headers. Each request has a 30-second abort deadline; cumulative
+backoff is capped at 60 seconds per operation. A longer server cooldown stops
+with a retry-later diagnostic rather than retrying early. Mutations are attempted
+once: an ambiguous POST/PATCH is never blindly replayed. PR creation recovery
+reconciles before creating again. Exhausted GitHub errors retain their stage and
+are saved as a bounded, sanitized `lastGitHubFailure` visible in status; preflight
+PR lookup failures appear in its blocker. Raw response bodies/headers are not
+persisted in these diagnostics.
+
 ### Workflow policy compiler
 
 Issue metadata + repository defaults + observed context produce an effective execution policy.
@@ -390,6 +408,22 @@ The planner/implementer should inspect durable repository decisions first and av
 Ordinary reversible implementation choices do not involve the owner.
 
 For v0.0.1 owner decisions are requested/answered through GitHub. Only the repository-owner response matching the current decision request is authoritative.
+
+The acknowledged request comment ID and server creation time are persisted as
+`pendingDecisionComment`. Decision reads use that stable time (with a one-second
+query overlap), never operational `updatedAt` or a response-completion cursor.
+GitHub's `since` filters **updated** comments; selection independently excludes
+comments preceding the stored ID/time and still honors newer owner-authored
+request headings. Replies must be strictly later than the request timestamp.
+An empty poll waits before retrying the same bounded request window, avoiding
+missed replies during an in-flight response or restart. Lookup failures leave
+the gate waiting; a pending decision cannot enter write-capable execution.
+
+Legacy pending decisions without an acknowledged comment identity, and requests
+whose POST response/state persistence was lost, stop for inspection rather than
+guessing an anchor or posting a duplicate request. The owner must inspect the
+GitHub request and any worktree, preserve/archive the old run using manual
+recovery, and start a fresh run before further execution.
 
 ---
 

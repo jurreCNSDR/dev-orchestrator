@@ -2,6 +2,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { ExecutionScope, withinExecution } from "../src/execution-scope.js";
 import type { Octokit } from "@octokit/rest";
 import {
   DEFAULT_GITHUB_LIMITS,
@@ -15,15 +16,18 @@ import { loadConfig } from "../src/config.js";
 const OWNER = "owner";
 
 interface CommentStub {
+  id?: number;
   user: { login: string } | null;
   body: string;
   created_at: string;
+  updated_at?: string;
 }
 
 interface PullStub {
   number: number;
   html_url: string;
-  head: { ref: string };
+  head: { ref: string; repo: { full_name: string } };
+  base: { ref: string; repo: { full_name: string } };
   body: string | null;
 }
 
@@ -32,7 +36,7 @@ function comment(login: string, body: string, createdAt: string): CommentStub {
 }
 
 function pull(number: number, head: string, body: string | null = null): PullStub {
-  return { number, html_url: `https://example.test/pulls/${number}`, head: { ref: head }, body };
+  return { number, html_url: `https://example.test/pulls/${number}`, head: { ref: head, repo: { full_name: "owner/repo" } }, base: { ref: "main", repo: { full_name: "owner/repo" } }, body };
 }
 
 /** Minimal Octokit stub that emulates server-side pagination and `since`. */
@@ -57,13 +61,22 @@ class StubOctokit {
   }
 
   issues = {
-    get: async (): Promise<never> => {
-      throw new Error("not stubbed");
+    get: async (): Promise<{ data: { number: number; title: string; body: string; state: string } }> => {
+      this.calls.push({ method: "get", params: {} });
+      const failure = this.nextFailure("get");
+      if (failure !== undefined) throw failure;
+      return { data: { number: 13, title: "Fixture", body: "", state: "open" } };
     },
     createComment: async (): Promise<{ data: Record<string, never> }> => {
+      this.calls.push({ method: "createComment", params: {} });
+      const failure = this.nextFailure("createComment");
+      if (failure !== undefined) throw failure;
       return { data: {} };
     },
     update: async (): Promise<{ data: Record<string, never> }> => {
+      this.calls.push({ method: "update", params: {} });
+      const failure = this.nextFailure("update");
+      if (failure !== undefined) throw failure;
       return { data: {} };
     },
     listComments: async (params: {
@@ -75,7 +88,9 @@ class StubOctokit {
       const failure = this.nextFailure("listComments");
       if (failure !== undefined) throw failure;
       const since = params.since ? new Date(params.since).getTime() : Number.NEGATIVE_INFINITY;
-      const visible = this.commentItems.filter((item) => new Date(item.created_at).getTime() >= since);
+      // GitHub documents update-time filtering; live verification also showed
+      // that a comment at the exact second supplied by `since` is included.
+      const visible = this.commentItems.filter((item) => new Date(item.updated_at ?? item.created_at).getTime() >= since);
       const page = params.page ?? 1;
       const start = (page - 1) * params.per_page;
       return { data: visible.slice(start, start + params.per_page) };
@@ -92,7 +107,8 @@ class StubOctokit {
       return { data: this.pullItems.slice(start, start + params.per_page) };
     },
     create: async (): Promise<never> => {
-      throw new Error("not stubbed");
+      this.calls.push({ method: "create", params: {} });
+      throw this.nextFailure("create") ?? new Error("not stubbed");
     }
   };
 }
@@ -125,7 +141,7 @@ describe("bounded GitHub lookups", () => {
     const decision = await client(stub).latestDecision(13, "2025-12-31T00:00:00.000Z");
     expect(decision).toBe("approve plan B");
     expect(stub.calls).toHaveLength(1);
-    expect(stub.calls[0]?.params["since"]).toBe("2025-12-31T00:00:00.000Z");
+    expect(stub.calls[0]?.params["since"]).toBe("2025-12-30T23:59:59.000Z");
     expect(stub.calls[0]?.params["per_page"]).toBe(DEFAULT_GITHUB_LIMITS.perPage);
   });
 
@@ -163,7 +179,7 @@ describe("bounded GitHub lookups", () => {
     const api = client(stub);
     expect(await api.latestDecision(13, "2026-01-01T02:00:00.000Z")).toBeNull();
     expect(stub.calls).toHaveLength(1);
-    expect(stub.calls[0]?.params["since"]).toBe("2026-01-01T02:00:00.000Z");
+    expect(stub.calls[0]?.params["since"]).toBe("2026-01-01T01:59:59.000Z");
   });
 
   it("returns a branch-prefixed PR with early exit instead of scanning everything", async () => {
@@ -217,10 +233,7 @@ describe("bounded GitHub retries", () => {
   it("stops after the retry budget and keeps the failure visible", async () => {
     const stub = new StubOctokit([]);
     stub.fail("pulls.list", [
-      requestError(429, "API rate limit exceeded"),
-      requestError(429, "API rate limit exceeded"),
-      requestError(429, "API rate limit exceeded"),
-      requestError(429, "API rate limit exceeded")
+      ...Array.from({ length: 4 }, () => Object.assign(requestError(429, "API rate limit exceeded"), { response: { headers: { "retry-after": "0" } } }))
     ]);
     const error = await client(stub, { maxRetries: 2 }).findOpenPullRequestForIssue(13).catch((value: unknown) => value);
     expect(error).toBeInstanceOf(Error);
@@ -232,8 +245,132 @@ describe("bounded GitHub retries", () => {
   it("does not retry authentication failures", async () => {
     const stub = new StubOctokit([]);
     stub.fail("pulls.list", [requestError(401, "Bad credentials")]);
-    await expect(client(stub, { maxRetries: 3 }).findOpenPullRequestForIssue(13)).rejects.toThrow("Bad credentials");
+    await expect(client(stub, { maxRetries: 3 }).findOpenPullRequestForIssue(13)).rejects.toThrow("failed after 1 attempt(s): authentication/permission failure");
     expect(stub.calls).toHaveLength(1);
+  });
+});
+
+describe("GitHub review regressions", () => {
+  it("rejects edited historical approvals independently of the update-filtered request subset", async () => {
+    const comments = [
+      { ...comment(OWNER, "## Owner decision required", "2026-01-01T00:00:00Z"), id: 1, updated_at: "2026-01-01T00:10:00Z" },
+      { ...comment(OWNER, "/decision obsolete", "2026-01-01T00:01:00Z"), id: 2, updated_at: "2026-01-01T00:10:00Z" },
+      { ...comment(OWNER, "## Owner decision required", "2026-01-01T00:05:00Z"), id: 3 }
+    ];
+    const api = client(new StubOctokit(comments));
+    expect(await api.latestDecision(13, "2026-01-01T00:05:00Z", 3)).toBeNull();
+    expect(await api.latestDecision(13, "2026-01-01T00:09:00Z")).toBeNull();
+    comments.push({ ...comment(OWNER, "/decision current", "2026-01-01T00:06:00Z"), id: 4 });
+    expect(await api.latestDecision(13, "2026-01-01T00:05:00Z", 3)).toBe("current");
+  });
+
+  it("retains request authentication, ordering and strict timestamp boundaries across pages", async () => {
+    const comments = [
+      { ...comment(OWNER, "## Owner decision required", "2026-01-01T00:05:00Z"), id: 3 },
+      { ...comment(OWNER, "/decision same second", "2026-01-01T00:05:00Z"), id: 4 },
+      { ...comment("intruder", "## Owner decision required", "2026-01-01T00:06:00Z"), id: 5 },
+      { ...comment(OWNER, "/decision valid", "2026-01-01T00:06:00Z"), id: 6 },
+      { ...comment("intruder", "/decision attack", "2026-01-01T00:07:00Z"), id: 7 }
+    ];
+    const stub = new StubOctokit(comments);
+    expect(await client(stub, { perPage: 2 }).latestDecision(13, "2026-01-01T00:05:00Z", 3)).toBe("valid");
+    expect(stub.calls).toHaveLength(3);
+  });
+
+  it("fetches only the relevant window out of 10,000 historical comments", async () => {
+    const comments = [...fillerComments(10_000),
+      comment(OWNER, "## Owner decision required", "2026-02-01T00:00:00Z"),
+      comment(OWNER, "/decision go", "2026-02-01T00:01:00Z")];
+    const stub = new StubOctokit(comments);
+    expect(await client(stub).latestDecision(13, "2026-02-01T00:00:00Z")).toBe("go");
+    expect(stub.calls).toHaveLength(1); // old full pagination: 101 requests
+  });
+
+  it.each([299, 300, 301, 10_000])("bounds no-match PR lookup with %i PRs", async (count) => {
+    const stub = new StubOctokit([], Array.from({ length: count }, (_, i) => pull(i + 1, `other-${i}`)));
+    const lookup = client(stub).findOpenPullRequestForIssue(13, { head: "issue/13-fix", base: "main" });
+    if (count > 300) await expect(lookup).rejects.toBeInstanceOf(GitHubTruncatedError);
+    else expect(await lookup).toBeNull();
+    expect(stub.calls).toHaveLength(count < 300 ? 3 : 4);
+  });
+
+  it.each(["fork", "base", "branch", "repository"])("refuses publication reuse on a misleading %s", async (kind) => {
+    const candidate = pull(1, "issue/13-fix", "Fixes #13");
+    if (kind === "fork") candidate.head.repo.full_name = "attacker/fork";
+    if (kind === "base") candidate.base.ref = "other";
+    if (kind === "branch") candidate.head.ref = "unrelated";
+    if (kind === "repository") candidate.base.repo.full_name = "owner/other";
+    const api = client(new StubOctokit([], [candidate]));
+    expect(await api.findOpenPullRequestForIssue(13)).toEqual({ number: 1, url: candidate.html_url });
+    await expect(api.findOpenPullRequestForIssue(13, { head: "issue/13-fix", base: "main" })).rejects.toThrow("conflicts");
+  });
+
+  it("reconciles only the exact publication target", async () => {
+    const api = client(new StubOctokit([], [pull(1, "issue/13-fix")]));
+    expect(await api.findOpenPullRequestForIssue(13, { head: "issue/13-fix", base: "main" })).toEqual({ number: 1, url: "https://example.test/pulls/1" });
+  });
+
+  it("reconciles a remotely accepted PR after its creation response was lost", async () => {
+    const pulls: PullStub[] = [];
+    const stub = new StubOctokit([], pulls);
+    stub.pulls.create = async () => {
+      stub.calls.push({ method: "create", params: {} });
+      pulls.push(pull(99, "issue/13-fix"));
+      throw requestError(502, "response lost");
+    };
+    const api = client(stub);
+    await expect(api.createPullRequest({ title: "fix", head: "issue/13-fix", base: "main", body: "Fixes #13" })).rejects.toThrow("ambiguous");
+    expect(await api.findOpenPullRequestForIssue(13, { head: "issue/13-fix", base: "main" })).toEqual({ number: 99, url: "https://example.test/pulls/99" });
+    expect(stub.calls.map((call) => call.method)).toEqual(["create", "pulls.list"]);
+  });
+
+  it("honors primary rate-limit reset headers and rejects invalid client bounds", async () => {
+    const stub = new StubOctokit();
+    stub.fail("get", [Object.assign(requestError(403, "Forbidden"), { response: { headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.ceil(Date.now() / 1000) + 15) } } })]);
+    const waits: number[] = [];
+    const api = new GitHubClient("owner/repo", "test-token", { baseDelayMs: 0 }, { octokit: stub as unknown as Octokit, sleep: async (ms) => { waits.push(ms); } });
+    await api.getIssue(13);
+    expect(waits[0]).toBeGreaterThan(14_000);
+    expect(waits[0]).toBeLessThanOrEqual(16_000);
+    expect(stub.calls).toHaveLength(2);
+    for (const limits of [{ maxRetries: Infinity }, { maxPages: 0 }, { perPage: 101 }, { baseDelayMs: -1 }]) {
+      expect(() => client(stub, limits)).toThrow("Invalid GitHub limit");
+    }
+  });
+
+  it.each(["createComment", "update", "create"])("does not replay an ambiguous %s write", async (method) => {
+    const stub = new StubOctokit();
+    stub.fail(method, [requestError(502, "response lost after server accepted the write")]);
+    const api = client(stub);
+    const action = method === "createComment" ? api.comment(13, "request") : method === "update" ? api.updateIssue(13, { body: "proposal" }) : api.createPullRequest({ title: "fix", head: "issue/13-fix", base: "main", body: "Fixes #13" });
+    await expect(action).rejects.toThrow("Write outcome may be ambiguous");
+    expect(stub.calls).toHaveLength(1);
+  });
+
+  it("honors server cooldowns and stops instead of sleeping beyond its budget", async () => {
+    for (const seconds of [10, 120]) {
+      const stub = new StubOctokit();
+      stub.fail("get", [Object.assign(requestError(429, "rate limit"), { response: { headers: { "retry-after": String(seconds) } } })]);
+      const waits: number[] = [];
+      const api = new GitHubClient("owner/repo", "test-token", { baseDelayMs: 0 }, { octokit: stub as unknown as Octokit, sleep: async (ms) => { waits.push(ms); } });
+      if (seconds === 10) { await api.getIssue(13); expect(waits).toEqual([10_000]); }
+      else { await expect(api.getIssue(13)).rejects.toThrow("rate-limited"); expect(waits).toEqual([]); }
+    }
+  });
+
+  it("cancels before any subsequent request during read backoff", async () => {
+    const scope = new ExecutionScope();
+    const stub = new StubOctokit();
+    stub.fail("get", [requestError(502, "temporary")]);
+    const api = new GitHubClient("owner/repo", "test-token", {}, { octokit: stub as unknown as Octokit, sleep: async () => { scope.cancel(); } });
+    await expect(withinExecution(scope, () => api.getIssue(13))).rejects.toThrow("Workflow interrupted");
+    expect(stub.calls).toHaveLength(1);
+  });
+
+  it("does not expose raw response secrets in diagnostics", async () => {
+    const stub = new StubOctokit();
+    stub.fail("get", [requestError(401, "secret-token-body")]);
+    await expect(client(stub).getIssue(13)).rejects.not.toThrow("secret-token-body");
   });
 });
 

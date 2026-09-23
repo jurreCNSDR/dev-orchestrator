@@ -1,4 +1,5 @@
 import { runBoundedCommand } from "./command-runner.js";
+import { assertRunning } from "./execution-scope.js";
 import type { OrchestratorConfig } from "./config.js";
 import type { GitHubIssue, GitHubPort } from "./github.js";
 import type { GitPin } from "./git-env.js";
@@ -34,9 +35,14 @@ export async function runPreflight(input: {
   }
 
   for (const dependency of [...new Set(input.policy.dependencies)]) {
-    const issue = await input.github.getIssue(dependency);
-    if (issue.state !== "closed") blockers.push(`Dependency #${dependency} is still ${issue.state}.`);
-    else evidence.push(`Dependency #${dependency} is closed.`);
+    try {
+      const issue = await input.github.getIssue(dependency);
+      if (issue.state !== "closed") blockers.push(`Dependency #${dependency} is still ${issue.state}.`);
+      else evidence.push(`Dependency #${dependency} is closed.`);
+    } catch (error) {
+      assertRunning();
+      blockers.push(`Could not check dependency #${dependency}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   try {
@@ -45,6 +51,7 @@ export async function runPreflight(input: {
       blockers.push(`An open PR already appears to handle #${input.issue.number}: ${existingPr.url}`);
     }
   } catch (error) {
+    assertRunning();
     // A bounded-lookup truncation or an exhausted API retry budget blocks
     // cleanly (visible in status) instead of failing the run: the duplicate-PR
     // question is unanswered, so implementation must not proceed.
