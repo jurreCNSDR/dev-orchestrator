@@ -8,7 +8,8 @@ import { applyFinalizationRecords } from "../src/finalize.js";
 import { runVerification } from "../src/verify.js";
 import { StateStore } from "../src/state.js";
 import type { OrchestratorConfig } from "../src/config.js";
-import type { GitHubIssue, GitHubPort } from "../src/github.js";
+import { DEFAULT_GITHUB_LIMITS, GitHubRequestError, GitHubTruncatedError, type CommentReference, type GitHubIssue, type GitHubPort, type PullRequestTarget } from "../src/github.js";
+import { formatRunStatus } from "../src/status.js";
 import type {
   ExecutionResult,
   PlanResult,
@@ -198,6 +199,84 @@ describe("workflow integration", () => {
     expect(state?.reviews.some((record) => record.kind === "independent" && record.result.verdict === "PASS")).toBe(true);
   });
 
+  it("keeps truncated owner lookup at the owner gate across resume", async () => {
+    const fixture = await createFixture();
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness({ planNeedsOwner: true });
+    const github = new FakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+    await runner.runNext();
+    const request = (await stateStore.load())!.pendingDecisionComment;
+    github.decisionError = new GitHubTruncatedError("decision lookup", 300, DEFAULT_GITHUB_LIMITS);
+    await expect(runner.resume()).rejects.toThrow("bounded lookup");
+    expect((await stateStore.load())?.state).toBe("WAITING_FOR_OWNER");
+    expect(formatRunStatus((await stateStore.load())!)).toContain("Last GitHub failure: GitHub API decision lookup");
+    github.decisionError = undefined;
+    await expect(runner.resume()).rejects.toThrow("No owner");
+    expect(harness.calls).toEqual(["plan"]);
+    expect((await stateStore.load())?.pendingDecisionComment).toEqual(request);
+    github.decision = "Approved";
+    await runner.resume();
+    expect((await stateStore.load())?.state).toBe("READY_TO_MERGE");
+  });
+
+  it("recovers a legacy blocked pending gate without implementation or a guessed request", async () => {
+    const fixture = await createFixture();
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness({ planNeedsOwner: true });
+    const github = new FakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+    await runner.runNext();
+    await stateStore.save({ ...(await stateStore.load())!, state: "BLOCKED", blockedReason: "legacy truncation", pendingDecisionComment: undefined });
+    github.decision = "stale answer";
+    await expect(runner.resume()).rejects.toThrow("no durable GitHub request identity");
+    expect(harness.calls).toEqual(["plan"]);
+    expect(github.decisionLookups).toEqual([]);
+  });
+
+  it("resumes with the server request boundary and waits before repeating an empty observation", async () => {
+    const fixture = await createFixture();
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness: new FakeHarness({ planNeedsOwner: true }), stateStore });
+    await runner.runNext();
+    const request = (await stateStore.load())!.pendingDecisionComment!;
+    const pollTimes: number[] = [];
+    github.onDecisionLookup = () => {
+      pollTimes.push(Date.now());
+      if (pollTimes.length === 2) github.decision = "Arrived during the previous response";
+    };
+    await runner.resume({ watch: true, pollSeconds: 0.05 });
+    expect(github.decisionLookups).toEqual([
+      { since: request.createdAt, requestId: request.id },
+      { since: request.createdAt, requestId: request.id }
+    ]);
+    expect(pollTimes[1]! - pollTimes[0]!).toBeGreaterThanOrEqual(40);
+    expect((await stateStore.load())?.ownerDecisions).toHaveLength(1);
+  });
+
+  it("persists rate-limit failure without losing finalization recovery", async () => {
+    const fixture = await createFixture();
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    github.publicationError = new GitHubRequestError("GitHub API PR lookup failed after 2 attempt(s): rate-limited; retry later or check quota.");
+    const harness = new FakeHarness();
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+    await expect(runner.runNext()).rejects.toThrow("rate-limited");
+    const saved = (await stateStore.load())!;
+    expect(saved.state).toBe("FINALIZING");
+    expect(saved.finalSha).toBeDefined();
+    expect(formatRunStatus(saved)).toContain("rate-limited");
+    github.publicationError = undefined;
+    github.existingPullRequest = { number: 202, url: "https://example.test/pulls/202" };
+    await runner.resume();
+    expect((await stateStore.load())?.state).toBe("READY_TO_MERGE");
+    expect((await stateStore.load())?.finalSha).toBe(saved.finalSha);
+    expect(github.createdPullRequests).toHaveLength(0);
+    expect(harness.calls).toEqual(["plan", "implement", "review"]);
+    expect(github.publicationTargets).toEqual([{ head: saved.branch, base: "main" }, { head: saved.branch, base: "main" }]);
+  });
+
   it("blocks a closed issue during preflight without creating a worktree", async () => {
     const fixture = await createFixture({ issueState: "closed" });
     const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
@@ -272,6 +351,20 @@ describe("workflow integration", () => {
 
     expect((await stateStore.load())?.state).toBe("BLOCKED");
     expect((await stateStore.load())?.blockedReason).toContain("Dependency #41 is still open");
+    expect(harness.calls).toEqual([]);
+  });
+
+  it("rechecks a failed dependency API lookup before any implementation on resume", async () => {
+    const fixture = await createFixture({ issueBody: "## Dependencies / blocked by\n- Blocked by #41\n" });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const harness = new FakeHarness();
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+    await runner.runNext();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect((await stateStore.load())?.blockedReason).toContain("Could not check dependency #41");
+    await runner.resume();
+    expect(github.fetchedIssues.filter((number) => number === 41)).toHaveLength(2);
     expect(harness.calls).toEqual([]);
   });
 
@@ -388,6 +481,11 @@ class FakeGitHub implements GitHubPort {
   readonly comments: string[] = [];
   readonly createdPullRequests: Array<{ number: number; url: string }> = [];
   decision: string | null = null;
+  decisionError?: Error;
+  publicationError?: Error;
+  onDecisionLookup?: () => void;
+  readonly decisionLookups: Array<{ since?: string; requestId?: number }> = [];
+  readonly publicationTargets: PullRequestTarget[] = [];
   failPullRequestCreation = false;
   existingPullRequest: { number: number; url: string } | null = null;
 
@@ -406,15 +504,23 @@ class FakeGitHub implements GitHubPort {
     return issue;
   }
 
-  async comment(_issueNumber: number, body: string): Promise<void> {
+  async comment(_issueNumber: number, body: string): Promise<CommentReference> {
     this.comments.push(body);
+    return { id: this.comments.length, createdAt: "2026-01-01T00:00:00Z" };
   }
 
-  async latestDecision(): Promise<string | null> {
+  async latestDecision(_issueNumber: number, since?: string, requestId?: number): Promise<string | null> {
+    this.decisionLookups.push({ since, requestId });
+    this.onDecisionLookup?.();
+    if (this.decisionError) throw this.decisionError;
     return this.decision;
   }
 
-  async findOpenPullRequestForIssue(): Promise<{ number: number; url: string } | null> {
+  async findOpenPullRequestForIssue(_issueNumber: number, target?: PullRequestTarget): Promise<{ number: number; url: string } | null> {
+    if (target) {
+      this.publicationTargets.push(target);
+      if (this.publicationError) throw this.publicationError;
+    }
     return this.existingPullRequest;
   }
 

@@ -55,6 +55,8 @@ const stateSchema = z.object({
   specialVerifications: z.array(z.object({ commitSha: sha, result: z.object({ kind: specialKind, passed: z.boolean(), evidence: strings, findings }).strict(), createdAt: timestamp }).strict()).max(100),
   requiredSpecialVerifications: z.array(specialKind).max(3).optional(),
   ownerDecisions: z.array(decision.extend({ answer: nonempty, answeredAt: timestamp })).max(100), pendingDecision: decision.optional(),
+  pendingDecisionComment: z.object({ id: z.number().int().positive().safe(), createdAt: timestamp }).strict().optional(),
+  lastGitHubFailure: text.optional(),
   pendingRemediationFindings: findings.optional(), pendingRemediationSource: z.enum(["verification", "review"]).optional(), blockedReason: text.optional(),
   pullRequest: z.object({ number: z.number().int().positive(), url: nonempty.pipe(z.string().url()) }).strict().optional(), createdAt: timestamp, updatedAt: timestamp
 }).strict().superRefine((state, ctx) => {
@@ -140,6 +142,7 @@ function truncateEvidence(state: RunState): RunState {
   const result = structuredClone(state);
   result.issueTitle = cut(result.issueTitle);
   if (result.blockedReason) result.blockedReason = cut(result.blockedReason);
+  if (result.lastGitHubFailure) result.lastGitHubFailure = cut(result.lastGitHubFailure);
   if (result.execution) {
     result.execution.summary = cut(result.execution.summary);
     result.execution.validation = result.execution.validation.map((item) => cut(item));

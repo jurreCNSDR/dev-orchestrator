@@ -19,6 +19,19 @@ function completed(): RunState {
   return { ...value, state: "READY_TO_MERGE", worktreePath: "/tmp/worktree", baseSha: "b".repeat(40), implementationSha: sha, verificationSha: sha, reviewedSha: sha, finalSha: "c".repeat(40), plan: { status: "READY", plan: [], risks: [], affectedAreas: [], verificationPlan: [] }, execution: { status: "COMPLETED", summary: "done", validation: [], risks: [] }, verification: { passed: true, checks: [] }, reviews: [{ kind: "independent", commitSha: sha, createdAt: value.createdAt, result: { verdict: "PASS", findings: [] } }], pullRequest: { number: 1, url: "https://example.test/pull/1" } };
 }
 describe("durable state validation", () => {
+  it("preserves the decision identity while bounding diagnostics and rejecting invalid anchors", async () => {
+    const store = await fixture();
+    const value: RunState = { ...state(), state: "WAITING_FOR_OWNER", pendingDecision: { category: "scope", question: "Proceed?", recommendation: "Wait", durability: "issue-only" }, pendingDecisionComment: { id: 5652060783, createdAt: "2026-09-13T07:53:13Z" }, lastGitHubFailure: "x".repeat(20_000) };
+    await store.save(value);
+    expect((await store.load())?.pendingDecisionComment).toEqual(value.pendingDecisionComment);
+    expect((await store.load())?.lastGitHubFailure).toContain("evidence truncated");
+    for (const anchor of [{ id: 0, createdAt: value.createdAt }, { id: 1, createdAt: "invalid" }, { id: Number.MAX_SAFE_INTEGER + 1, createdAt: value.createdAt }]) {
+      await expect(store.save({ ...value, pendingDecisionComment: anchor })).rejects.toThrow("invalid");
+    }
+    // Old snapshots remain readable; the runner refuses to guess their anchor.
+    await store.save({ ...value, pendingDecisionComment: undefined });
+    expect((await store.load())?.state).toBe("WAITING_FOR_OWNER");
+  });
   it("roundtrips argv policy without strengthening it on resume", async () => {
     const store = await fixture(), value = state();
     value.policy.validation = [[process.execPath, "-e", "process.exit(0)"]];

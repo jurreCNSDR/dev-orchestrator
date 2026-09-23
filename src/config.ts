@@ -4,6 +4,7 @@ import YAML from "yaml";
 import { z } from "zod";
 import { CommandSpecSchema } from "./command-runner.js";
 import { MIN_OUTPUT_BYTES } from "./process.js";
+import { DEFAULT_GITHUB_LIMITS, type GitHubLimits } from "./github.js";
 
 const ReasoningEffort = z.enum(["none", "low", "medium", "high", "xhigh", "max"]);
 const BudgetClass = z.enum(["economy", "balanced", "coding", "premium", "critical"]);
@@ -43,6 +44,12 @@ const ConfigSchema = z.object({
     timeoutMs: z.number().int().positive().max(600_000).default(120_000),
     maxOutputBytes: z.number().int().min(MIN_OUTPUT_BYTES).max(10 * 1024 * 1024).default(256 * 1024)
   }).default({ timeoutMs: 120_000, maxOutputBytes: 256 * 1024 }),
+  githubLimits: z.object({
+    perPage: z.number().int().min(10).max(100).default(DEFAULT_GITHUB_LIMITS.perPage),
+    maxPages: z.number().int().min(1).max(10).default(DEFAULT_GITHUB_LIMITS.maxPages),
+    maxRetries: z.number().int().min(0).max(5).default(DEFAULT_GITHUB_LIMITS.maxRetries),
+    baseDelayMs: z.number().int().min(0).max(30_000).default(DEFAULT_GITHUB_LIMITS.baseDelayMs)
+  }).default({ ...DEFAULT_GITHUB_LIMITS }),
   modelPolicy: z.object({
     roleBudgets: z.record(ModelRole, BudgetClass).optional(),
     budgets: z.record(
@@ -55,9 +62,10 @@ const ConfigSchema = z.object({
   }).default({})
 });
 
-export type OrchestratorConfig = Omit<z.infer<typeof ConfigSchema>, "statePath" | "commandLimits"> & {
+export type OrchestratorConfig = Omit<z.infer<typeof ConfigSchema>, "statePath" | "commandLimits" | "githubLimits"> & {
   statePath?: string;
   commandLimits?: { timeoutMs: number; maxOutputBytes: number };
+  githubLimits?: GitHubLimits;
 };
 
 /**

@@ -52,6 +52,18 @@ commandLimits:
   timeoutMs: 120000
   maxOutputBytes: 262144
 
+# Lookups fetch at most maxPages + 1 pages (the last is an existence probe).
+# Decision polls use the persisted request ID/time, never a moving local clock.
+# Safe reads retry at most maxRetries times, respecting server cooldowns, with
+# exponential backoff from baseDelayMs (60s cumulative sleep / 30s per request).
+# Mutations are not automatically retried. Truncation stops without guessing;
+# owner/publication lookup failures retain their recovery stage and status.
+githubLimits:
+  perPage: 100
+  maxPages: 3
+  maxRetries: 3
+  baseDelayMs: 1000
+
 # Workflow code routes to budget classes, not providers. These are conservative
 # current Codex bindings: GPT-5.3-Codex varies reasoning spend for economy through
 # coding, while GPT-5.6 Sol is reserved for premium/critical judgement. An

@@ -692,6 +692,7 @@ describe("resume path-boundary enforcement", () => {
       },
       plan: { status: "NEEDS_OWNER" as const, plan: ["Fixture plan."], affectedAreas: ["fixture"], risks: [], verificationPlan: [], decision },
       pendingDecision: decision,
+      pendingDecisionComment: { id: 1, createdAt: "2026-01-01T00:00:00Z" },
       resolvedPaths: {
         repositoryRoot: resolved.repositoryRoot,
         backlogRel: resolved.backlogRel,
