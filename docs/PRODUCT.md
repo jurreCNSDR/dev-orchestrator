@@ -6,7 +6,9 @@ _Target milestone: **v0.0.1**_
 
 ## 1. Purpose
 
-Dev Orchestrator turns approved engineering work into verified pull requests while keeping product direction and consequential decisions with the repository owner.
+Dev Orchestrator turns approved product and engineering intent into verified software changes while keeping product direction, design direction and consequential decisions with the repository owner.
+
+The long-term operating model is that the owner can work primarily as a **product manager and designer**: define the problem, desired behavior, UX, constraints, priorities and acceptance criteria, then let Dev Orchestrator translate that approved intent into the engineering loop required to produce a trustworthy result.
 
 The problem is not that coding models cannot write code. The problem is that the owner still has to act as the orchestration layer:
 
@@ -28,26 +30,26 @@ choose issue
 The desired operating model is:
 
 ```text
-customer/support/product work
+customer/support/product/design intent
         ↓
-owner creates rough tickets
+owner defines desired outcome + UX + constraints
         ↓
-Dev Orchestrator refines approved tickets
+Dev Orchestrator refines approved work
         ↓
-owner approves roadmap/backlog changes
+owner approves scope/backlog changes
         ↓
 execution-ready work
         ↓
-Dev Orchestrator runs the engineering loop
+plan → implement → verify → review → remediate
         ↓
 verified PRs / useful blocked handoffs
         ↓
-owner focuses on product and important decisions
+owner focuses on product, design and consequential decisions
 ```
 
 North-star description:
 
-> **Turn an engineering backlog into verified PRs through a model-agnostic software factory, so the human can focus on product rather than babysitting coding agents.**
+> **Turn approved product intent and an engineering backlog into verified, secure and maintainable software through a model-agnostic engineering control plane, so the human can focus on product and design rather than babysitting coding agents.**
 
 The immediate goal is personal use. External/open-source/commercial use is a later decision.
 
@@ -61,9 +63,11 @@ The workflow assumes the user:
 
 - manages product work through GitHub issues and a sequenced backlog;
 - uses coding harnesses such as Codex and may later use Claude Code/OpenCode;
-- wants to spend more time on roadmap, customer feedback and product decisions;
+- wants to spend more time on roadmap, customer feedback, product decisions and design;
+- wants to describe desired product behavior and UX without manually translating every requirement into low-level engineering instructions;
 - wants implementation to continue without constant terminal supervision;
-- wants to inspect diffs before trusting/merging work;
+- wants to monitor progress and answer material decisions from GitHub/GitHub Mobile where practical;
+- wants to inspect diffs and evidence before trusting/merging work;
 - values correctness over maximum autonomous throughput;
 - expects models/providers to become increasingly interchangeable commodities.
 
@@ -78,7 +82,8 @@ Possible later users include other solo developers, small AI-native teams and op
 - what gets built;
 - prioritization and roadmap;
 - approval of new backlog items or issue splits;
-- material product decisions;
+- material product decisions and desired user behavior;
+- UX/design direction and material design trade-offs;
 - material architecture/security/data/billing/infrastructure decisions;
 - authority expansion;
 - self-modification of Dev Orchestrator;
@@ -89,6 +94,7 @@ Possible later users include other solo developers, small AI-native teams and op
 
 - work intake from the configured project system;
 - issue readiness/refinement;
+- implementation planning and engineering decomposition inside owner-approved scope;
 - deterministic preflight;
 - workflow state;
 - risk/effective-policy compilation;
@@ -96,6 +102,7 @@ Possible later users include other solo developers, small AI-native teams and op
 - harness/model routing policy;
 - context/session handoff boundaries;
 - deterministic verification;
+- browser/user-flow verification when policy requires it;
 - independent review routing;
 - bounded remediation;
 - recovery/checkpoints;
@@ -165,6 +172,29 @@ The implementer must not be the only source claiming its work is correct.
 
 Tests always provide an independent mechanism. Meaningful work should normally receive a fresh independent review. Critical/security-sensitive work may require a dedicated adversarial review.
 
+### Product and design intent remain human-owned
+
+Dev Orchestrator may infer routine engineering implementation details from approved product intent, repository context and existing design conventions. It must not silently redefine the requested user behavior, invent a new product direction or make a material UX trade-off that changes the owner's intent.
+
+The desired long-term split is:
+
+```text
+owner
+  → what / why / desired experience / important constraints
+
+Dev Orchestrator
+  → how / implement / test / review / recover
+
+owner
+  → consequential decisions / final acceptance / release authority
+```
+
+### Security, scalability and UX need evidence
+
+Labels such as "secure", "scalable" or "good UX" are not completion evidence by themselves.
+
+Where relevant, the workflow should prefer measurable or inspectable proof: authorization tests, dependency/static-security tooling, load/performance checks, browser/E2E flows, accessibility checks, screenshots/traces and adversarial review. AI judgment can identify risks and hypotheses, but it should not replace deterministic evidence where deterministic evidence is available.
+
 ### Exact-code evidence
 
 Verification/review evidence belongs to an exact Git SHA. Code changes invalidate evidence that no longer applies.
@@ -226,6 +256,7 @@ baseline deterministic verification
 checkpoint commit
         ↓
 required special verification
+(browser/E2E, migration, external service, etc.)
         ↓
 required fresh independent/security review
         ↓
@@ -393,7 +424,11 @@ After v0.0.1 is trustworthy, evaluate in roughly this order based on real pain:
 - hard per-run/night/month budgets;
 - OpenCode as a multi-provider/local execution harness;
 - structured context compaction/handoff between models;
+- first-class Playwright-backed browser/E2E verification with screenshots/traces and failure evidence tied to exact SHAs;
 - daemon/always-on operation;
+- GitHub-first remote monitoring/decisions so routine unattended runs can be supervised from a phone without a custom dashboard;
+- post-merge issue-branch/worktree cleanup;
+- higher-level product/design-intent refinement that can propose bounded implementation slices while requiring owner approval before issue creation or backlog mutation;
 - messaging integrations for decisions/notifications;
 - authority levels such as observe → implement → PR → low-risk auto-merge;
 - CI/review-comment follow-up after PR creation;
@@ -490,7 +525,8 @@ The owner should increasingly spend time on:
 
 - customers and feedback;
 - roadmap/prioritization;
-- writing/approving good tickets;
+- product specification and design;
+- writing/approving good tickets or higher-level feature briefs;
 - consequential decisions;
 - inspecting important diffs/outcomes.
 
