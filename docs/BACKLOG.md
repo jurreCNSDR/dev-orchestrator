@@ -64,7 +64,7 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 - [x] #10 — Bound preflight and verification command execution
 - [x] #11 — Validate and bound persisted workflow state
 - [x] #12 — Enforce repository and record path boundaries
-- [ ] #13 — Reduce GitHub API pagination and polling overhead
+- [x] #13 — Reduce GitHub API pagination and polling overhead
 - [ ] #17 — Follow-up: GitHub lookup robustness gaps from #13 (blocked by #13)
 - [ ] #14 — Bound prompt, diff, and workflow evidence payloads
 - [ ] #15 — Establish repeatable dependency advisory validation
