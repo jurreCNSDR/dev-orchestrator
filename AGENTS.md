@@ -15,7 +15,8 @@ Do not reconstruct product intent from old commits or chats when current reposit
 The owner decides:
 
 - roadmap/priorities;
-- product scope;
+- product scope and desired user behavior;
+- UX/design direction and material design trade-offs;
 - material architecture/security/data/billing/infrastructure choices;
 - authority expansion;
 - self-modification policy;
@@ -26,6 +27,7 @@ Dev Orchestrator code owns:
 - workflow state;
 - preflight;
 - effective policy;
+- routine engineering planning/decomposition inside approved scope;
 - owner gates;
 - verification/review routing;
 - bounded remediation;
@@ -67,6 +69,8 @@ Do not add these unless a GitHub issue explicitly requires them:
 - hosted/team features.
 
 Preserve seams where cheap, but do not implement hypothetical abstractions.
+
+The documented long-term product/design and unattended-operation vision does not expand v0.0.1 implementation scope. Prove the current loop through ROI Calculator dogfooding before promoting later roadmap items.
 
 ## 3. Inspect before editing
 
@@ -111,6 +115,7 @@ provider/model
 Rules:
 
 - Workflow state transitions belong to the orchestrator.
+- `runner.ts` should coordinate workflow phases; complex operations may be extracted only when real dogfooding demonstrates a useful boundary with its own invariants, evidence, recovery behavior or multiple implementations. Avoid one-file-per-step refactors.
 - A model/harness cannot declare itself merge-ready.
 - Provider-specific concepts must not leak into durable workflow semantics without a current requirement.
 - Planning/review are read-only.
@@ -163,6 +168,8 @@ pnpm build
 ```
 
 If a command does not exist yet, implement the issue that establishes it rather than pretending it passed.
+
+When a later issue introduces frontend/browser verification, prefer deterministic Playwright user-flow evidence (with useful screenshots/traces on failure) over an AI-only claim that the UI works. Browser evidence must follow the same exact-SHA invalidation rules as other special verification.
 
 Add focused tests for changed behavior, especially:
 
