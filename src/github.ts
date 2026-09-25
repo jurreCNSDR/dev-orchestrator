@@ -100,6 +100,11 @@ export function selectDecisionComment(
     .at(-1);
   const threshold = Math.max(Date.parse(latestRequest?.created_at ?? "") || 0, Date.parse(sinceIso ?? "") || 0);
 
+  // Strict `>` is deliberate: a reply whose creation timestamp is not
+  // strictly later than the request anchor is never accepted for that
+  // request, no matter how often the window is re-polled. Selection compares
+  // immutable creation time, so editing the reply does not help either; the
+  // owner must post a new reply with a strictly later creation timestamp.
   const candidates = comments
     .filter((comment) => comment.user?.login === owner)
     .filter((comment) => !threshold || Date.parse(comment.created_at ?? "") > threshold)
@@ -238,6 +243,14 @@ export class GitHubClient implements GitHubPort {
     // from a genuinely overflowing collection (block). Callers must not cache
     // a null across stages: finalization re-checks because publication
     // evidence must reflect current state, not preflight.
+    // Publication reconciliation scans the full bounded window for the exact
+    // head repository/ref plus base repository/ref before reporting a
+    // misleading-reference conflict: an early misleading entry must not hide
+    // the exact target on a later page. A misleading reference still never
+    // authorizes reuse; it blocks once the window proves no exact match.
+    let conflict: { number: number } | null = null;
+    const conflictError = (pullNumber: number) =>
+      new GitHubRequestError(`GitHub PR #${pullNumber} conflicts with issue #${issueNumber}; it does not match this run's repository/head/base. Inspect before publication.`);
     for (let page = 1; ; page += 1) {
       const { data } = await this.withRetry(`findOpenPullRequest #${issueNumber} page ${page}`, () =>
         this.octokit.pulls.list({
@@ -258,11 +271,14 @@ export class GitHubClient implements GitHubPort {
         // Broad issue references identify preflight conflicts, not publication
         // evidence. Reuse requires this run's exact repository/head/base.
         for (const pull of data) {
+          if (typeof pull.base?.ref !== "string") {
+            throw new GitHubRequestError(`GitHub PR #${pull.number} for issue #${issueNumber} has a missing base; cannot verify repository/head/base. Inspect before publication.`);
+          }
           const exact = pull.head.ref === expected.head && pull.head.repo?.full_name === `${this.owner}/${this.repo}` &&
-            pull.base.ref === expected.base && pull.base.repo.full_name === `${this.owner}/${this.repo}`;
+            pull.base.ref === expected.base && pull.base.repo?.full_name === `${this.owner}/${this.repo}`;
           if (exact) return { number: pull.number, url: pull.html_url };
-          if (pull.head.ref === expected.head || matchOpenPullRequestForIssue([pull], issueNumber)) {
-            throw new GitHubRequestError(`GitHub PR #${pull.number} conflicts with issue #${issueNumber}; it does not match this run's repository/head/base. Inspect before publication.`);
+          if (!conflict && (pull.head.ref === expected.head || matchOpenPullRequestForIssue([pull], issueNumber))) {
+            conflict = { number: pull.number };
           }
         }
       }
@@ -270,9 +286,13 @@ export class GitHubClient implements GitHubPort {
         if (data.length > 0) {
           throw new GitHubTruncatedError(`findOpenPullRequest #${issueNumber}`, this.limits.maxPages * this.limits.perPage, this.limits);
         }
+        if (conflict) throw conflictError(conflict.number);
         return null;
       }
-      if (data.length < this.limits.perPage) return null;
+      if (data.length < this.limits.perPage) {
+        if (conflict) throw conflictError(conflict.number);
+        return null;
+      }
     }
   }
 
