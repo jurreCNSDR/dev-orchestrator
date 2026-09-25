@@ -1,6 +1,8 @@
 # Dev Orchestrator
 
-Dev Orchestrator is a CLI-first development control plane for turning approved GitHub work into verified pull requests without requiring the owner to babysit coding agents.
+Dev Orchestrator is a CLI-first development control plane for turning approved product/engineering work into verified pull requests without requiring the owner to babysit coding agents.
+
+The long-term goal is that the owner can operate primarily as a **product manager and designer**: define what should exist, the desired UX and important constraints, then let Dev Orchestrator drive the engineering loop toward working, secure and maintainable software with inspectable evidence.
 
 Current status: **internal pre-release; building toward v0.0.1**.
 
@@ -149,6 +151,8 @@ The repository already contains prototype implementations for:
 - merge-ready PR creation.
 
 The v0.0.1 backlog focuses on making this loop deterministic, testable, operator-friendly and proven against real ROI Calculator work rather than adding more breadth.
+
+Later milestones build toward unattended sequential backlog execution, Playwright-backed frontend/browser proof, GitHub-first remote supervision, safe post-merge cleanup, replaceable harnesses/models and higher-level owner-approved product/design decomposition. These are roadmap directions, not claims about the current release.
 
 ## Install for personal use
 
@@ -317,6 +321,7 @@ Before this becomes an installation path for other people, the project needs a
 versioned release/install method, configuration onboarding and migrations,
 clearer credential setup, and dogfooding evidence across real repositories.
 It does not yet provide a hosted service, team accounts, background worker,
+continuous backlog execution, first-class Playwright integration,
 multi-repository scheduling, provider choice, automatic merge or deployment.
 Those limits are deliberate: a broader audience should inherit the same evidence
 and owner-control guarantees, not a weaker shortcut.
@@ -393,3 +398,15 @@ Dev Orchestrator should optimize in this order:
 4. throughput.
 
 The model is a replaceable worker. The orchestrator owns engineering-process reliability.
+
+Long-term product split:
+
+```text
+owner: product / design / priorities / consequential decisions
+                         ↓
+                 Dev Orchestrator
+                         ↓
+        plan / implement / prove / review / repair
+                         ↓
+                 merge-ready software
+```

@@ -101,18 +101,25 @@ The release gate requires real ROI Calculator dogfooding, not merely passing uni
 
 ## Planned tickets — not GitHub issues yet
 
+- [ ] Use the first ROI Calculator dogfood runs to classify real failures as orchestrator bugs, workflow/UX friction, model failures, harness/context failures or genuinely missing capabilities before broadening the architecture.
+- [ ] Add first-class Playwright-backed browser verification for frontend work, including deterministic user-flow assertions and SHA-bound evidence.
+- [ ] Capture useful Playwright failure artifacts (for example screenshots, traces and console/network diagnostics) and expose concise references in status/PR handoff rather than burying them in model output.
+- [ ] Refine frontend verification policy so UI-affecting changes can require targeted browser/E2E checks while critical flows such as auth, billing, permissions and publishing can require stricter coverage.
+- [ ] After dogfooding establishes the natural seams, reduce `runner.ts` toward workflow coordination by extracting only complex operations with their own invariants/evidence/recovery behavior; avoid one-file-per-step or speculative framework refactors.
 - [ ] Run the orchestrator as a detachable local background service while keeping the CLI as the operator surface.
 - [ ] Add `attach`, graceful `stop` and safe shutdown behavior without losing durable run state.
 - [ ] Add sequential `run --backlog` queue execution with clear stop conditions for owner decisions, blockers and configured limits.
+- [ ] Make unattended progress, blockers, owner decisions and PR-ready outcomes visible through GitHub in a phone-friendly form so GitHub/GitHub Mobile can act as the default remote control surface.
 - [ ] Introduce first-class session-health events for timeout, repeated failed attempts, stalled progress, context pressure, rate limits and provider usage exhaustion where the harness exposes them.
 - [ ] Add bounded runtime/attempt ceilings so an unattended run cannot loop indefinitely.
+- [ ] Add post-merge cleanup that removes the issue worktree and implementation branch only after GitHub confirms the owner-approved PR merged, with idempotent recovery after interruption.
 - [ ] Produce a compact overnight/session report covering completed PRs, blocked work, owner decisions, verification/review results and unresolved follow-ups.
 - [ ] Add restart/reboot recovery for the background service on supported local platforms without automatically resuming ambiguous write state.
 - [ ] Dogfood unattended sequential operation across a meaningful ROI Calculator backlog slice before release.
 
 ### v0.0.2 release boundary
 
-A user can start the worker, close/hide the terminal UI, return later and understand exactly what completed, what stopped and why.
+A user can start the worker, leave the computer, supervise material decisions from GitHub when needed, and return later to browser-verified/otherwise policy-verified PRs or clear blocked handoffs with no hidden branch/worktree debris.
 
 ---
 
@@ -397,6 +404,7 @@ Workers are replaceable execution capacity. Workflow authority and durable state
 ## Planned tickets — not GitHub issues yet
 
 - [ ] Record repo-specific role outcomes such as first-pass verification, review defect rate, remediation cycles, cost, context use and execution time.
+- [ ] Define an optional structured decision/outcome telemetry export for research use (for example bounded decision context, prediction, later observed outcome and label provenance) without treating model output as ground truth; keep it opt-in, privacy-aware and separate from operational logs/raw prompts.
 - [ ] Build a sanitized historical task/evidence corpus from completed runs without depending on raw private chain-of-thought transcripts.
 - [ ] Add `eval` tooling that replays representative bounded repository tasks against candidate model/harness routes.
 - [ ] Define pass thresholds per workflow role/capability class rather than one global model score.
@@ -511,6 +519,7 @@ v1.0.0 is primarily a **release/contract milestone**, not an excuse for another 
 
 - [ ] The local CLI remains a first-class complete product; no hosted service is required to use the core workflow.
 - [ ] Approved rough work can be refined into implementation-ready tickets without silent roadmap mutation.
+- [ ] An owner-approved product/design brief or milestone can be decomposed into proposed bounded implementation slices when useful, but issue creation, sequencing and backlog mutation remain subject to explicit owner approval.
 - [ ] Single-issue, sequential backlog and safely concurrent execution are all supported within explicit policy limits.
 - [ ] Models/providers/harnesses are replaceable through project-defined capability classes, fallbacks, health/context handling and hard budgets.
 - [ ] Cloud and validated local workers can participate under the same workflow/evidence contract.
@@ -530,11 +539,13 @@ v1.0.0 is primarily a **release/contract milestone**, not an excuse for another 
 ```text
 customer / product / support signals
             ↓
+  human defines product/design intent
+            ↓
       human prioritizes
             ↓
- rough approved work items
+ rough approved work / milestone
             ↓
-   refine against repository
+ refine / propose bounded implementation slices
             ↓
  owner approves scope/backlog
             ↓
@@ -544,7 +555,8 @@ customer / product / support signals
       ├─ budgets + session health
       ├─ durable state / recovery
       ├─ workers / concurrency
-      ├─ verification / review
+      ├─ deterministic + Playwright/special verification
+      ├─ independent/security/UX-aware review
       ├─ CI + review follow-up
       └─ evidence / audit
             ↓
@@ -558,7 +570,7 @@ customer / product / support signals
 
 North-star remains:
 
-> **Turn an engineering backlog into verified PRs through a model-agnostic software factory, so the human can focus on product rather than babysitting coding agents.**
+> **Turn approved product intent and an engineering backlog into verified, secure and maintainable software through a model-agnostic engineering control plane, so the human can focus on product and design rather than babysitting coding agents.**
 
 ---
 
@@ -568,7 +580,7 @@ The current v1 vision does **not** require:
 
 - an IDE replacement;
 - a mandatory web dashboard;
-- autonomous product-roadmap creation;
+- autonomous product-roadmap creation without owner approval;
 - models silently creating/prioritizing their own work;
 - unrestricted production mutation/deployment;
 - one proprietary model/provider/harness as a hard dependency;

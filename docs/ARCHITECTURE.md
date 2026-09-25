@@ -22,6 +22,28 @@ model/provider
 
 The orchestrator owns workflow semantics, state, authority, verification/review gates and publication. The coding harness owns execution inside the approved scope.
 
+### Long-term operating direction
+
+v0.0.1 starts from implementation-ready GitHub work, but the intended product boundary is broader:
+
+```text
+owner product/design intent
+        ↓
+approved backlog / executable issues
+        ↓
+Dev Orchestrator control plane
+        ↓
+plan → implement → verify → review → remediate
+        ↓
+verified merge-ready software
+        ↓
+owner accepts consequential decisions and merge/release
+```
+
+The owner should be able to work mainly at the product/design layer while the orchestrator absorbs routine engineering execution. Higher-level decomposition may be added later, but it must preserve owner authority over scope, roadmap and material UX/product decisions.
+
+Unattended operation is also a target capability: the control plane should eventually be able to continue safely while the owner is away, surface progress and material decisions through GitHub-friendly control surfaces, and stop conservatively when human authority is required.
+
 ---
 
 ## 2. v0.0.1 constraints
@@ -104,7 +126,7 @@ If durable product/architecture policy changes, that change belongs in the targe
 
 ### CLI
 
-`src/cli.ts` is the primary operator surface.
+`src/cli.ts` is the primary operator surface. GitHub remains the primary remote review/decision surface; the long-term design should make routine status and owner gates usable from GitHub/GitHub Mobile without requiring a custom dashboard.
 
 v0.0.1 jobs:
 
@@ -256,7 +278,7 @@ Use SQLite/Postgres only when concurrent/history requirements make a single JSON
 
 ### Git/worktree adapter
 
-Every implementation issue runs in an isolated worktree and issue branch.
+Every implementation issue runs in an isolated worktree and issue branch. The configured base branch may be `main`, `dev`, `staging` or another owner-approved target; workflow semantics must not assume a branch name.
 
 The base repository must remain clean before a run creates a new worktree.
 
@@ -279,6 +301,14 @@ contain the exact generated record contents. The final SHA is persisted before
 a non-force push. Resume reconciles one matching unrecorded finalization commit
 and always looks up an existing open PR before creating one; ambiguous
 repository or publication state remains in `FINALIZING` or becomes `BLOCKED`.
+
+### Workflow runner
+
+`src/runner.ts` is the workflow coordinator. Its durable responsibility is to move a run through valid states, invoke the appropriate phase/capability, evaluate results and decide whether to continue, block, remediate or publish.
+
+The runner should remain readable as an executable description of the workflow rather than becoming the implementation location for every complex operation. After dogfooding proves natural seams, operations with their own invariants, evidence, recovery behavior or multiple implementations should move behind focused modules/services. Likely candidates include browser verification, review/remediation, publication and owner-decision/recovery handling.
+
+Do **not** perform a speculative large refactor before real usage shows which boundaries are valuable.
 
 ### Coding harness
 
@@ -462,6 +492,10 @@ Policy may require additional evidence:
 - migration;
 - external-service/sandbox verification.
 
+For frontend/browser work, the preferred future deterministic browser layer is **Playwright**. Playwright-backed verification should execute real user flows and may capture assertions, screenshots, traces, console/network failures and relevant artifacts. Evidence must be associated with the exact implementation SHA, and any implementation change invalidates stale browser evidence.
+
+AI-guided browser inspection may later supplement deterministic Playwright tests for UX/design judgment, but it does not replace deterministic E2E assertions.
+
 Special verification may use the harness to operate tools but cannot mutate tracked implementation state.
 
 ### Final verification
@@ -533,6 +567,8 @@ validate final public-history content
 A restart must be able to recognize already-completed safe steps rather than duplicate them.
 
 v0.0.1 never merges or deploys automatically.
+
+Later unattended operation should also define post-merge cleanup: once GitHub confirms the owner-approved PR is merged, the issue worktree and implementation branch may be removed under a bounded, idempotent cleanup contract. Cleanup must never infer a merge from local state alone.
 
 ---
 
@@ -609,12 +645,16 @@ A blocked handoff should explain:
 
 Preserve clean seams for later:
 
+- product/design-intent refinement into proposed bounded implementation slices, with explicit owner approval before issue/backlog mutation;
 - capability-class model routing/fallbacks;
 - OpenCode/Claude Code harnesses;
 - OpenRouter/direct model APIs;
 - context compaction/handoffs;
 - hard cost budgets;
-- daemon/always-on service;
+- Playwright-backed browser verification and artifact/evidence handling;
+- daemon/always-on service and sequential eligible-backlog execution;
+- GitHub-first remote status/owner decisions suitable for phone-based supervision;
+- post-merge branch/worktree cleanup;
 - notifications/messaging;
 - safe parallel issue execution;
 - multi-repository workers;
