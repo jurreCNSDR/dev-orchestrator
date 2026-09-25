@@ -7,8 +7,10 @@ import { GitHubClient, GitHubRequestError, GitHubTruncatedError, DEFAULT_GITHUB_
 import { CodexCliHarness, type CodingHarness } from "./harness.js";
 import { StateStore } from "./state.js";
 import {
+  CHANGED_FILES_MAX_BYTES,
   createIssueWorktree,
   diffAgainstBase,
+  GitChangedFilesOverflowError,
   GitDiffOverflowError,
   productionGitOperations,
   removeCreatedWorktree,
@@ -44,6 +46,7 @@ import { ActiveRunLock } from "./lock.js";
 import {
   boundBlockerForGitHub,
   boundDiff,
+  changedFilesOverflowBlockReason,
   checkPromptBudget,
   diffOverflowBlockReason,
   diffPayloadBlockReason,
@@ -497,7 +500,11 @@ export class WorkflowRunner {
       state = { ...state, baseSha: await this.git.headSha(pin), updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     }
-    const inferredPolicy = strengthenPolicy(state.policy, issue.body, await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, await this.git.headSha(pin)));
+    // Filename listings are capture-bounded at the Git boundary (1 MiB
+    // anti-amplification ceiling); overflow blocks before write-capable work.
+    const strengthenFiles = await this.boundedChangedFiles(pin, `origin/${this.config.baseBranch}`, await this.git.headSha(pin), issue, state, "No write-capable work was started.");
+    if (!strengthenFiles) return (await this.stateStore.load()) ?? state;
+    const inferredPolicy = strengthenPolicy(state.policy, issue.body, strengthenFiles);
     if (JSON.stringify(inferredPolicy.requirements) !== JSON.stringify(state.policy.requirements)) {
       state = { ...state, policy: inferredPolicy, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
@@ -726,16 +733,15 @@ export class WorkflowRunner {
       return null;
     }
     if (result.status === "NEEDS_OWNER") {
-      const gated = await this.requestOwnerDecision(state, issue, result.decision!, options);
-      if (!gated) {
-        // Pause for an answer arriving on a later resume: persist a one-shot
-        // continuation of this admitted attempt. Reload the WAITING_FOR_OWNER
-        // checkpoint first: requestOwnerDecision already saved it and the
-        // in-memory FIXING state is stale. Never set at scheduling time.
-        const paused = (await this.stateStore.load()) ?? state;
-        await this.stateStore.save({ ...paused, pendingRemediationOwnerContinuation: true, updatedAt: new Date().toISOString() });
-        return null;
-      }
+      // Pass the admission through the owner gate: the token is set on the
+      // state entering WAITING_FOR_OWNER so both the gate checkpoint and the
+      // acknowledged comment-identity save carry it. No second save follows,
+      // so a crash after the checkpoint cannot lose the admission. Never set
+      // at scheduling time.
+      const gated = await this.requestOwnerDecision(state, issue, result.decision!, options, {
+        preserveAdmission: true,
+      });
+      if (!gated) return null;
       // Owner-decision continuation belongs to the already-admitted attempt;
       // propagate the admission flag so a budgeted NEEDS_OWNER flow is not
       // rejected as an exhausted retry.
@@ -782,7 +788,8 @@ export class WorkflowRunner {
 
     while (true) {
       const sha = await this.git.headSha(pin);
-      const changedFiles = await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, sha);
+      const changedFiles = await this.boundedChangedFiles(pin, `origin/${this.config.baseBranch}`, sha, issue, state, "No verification result was accepted.");
+      if (!changedFiles) return null;
       const kinds = requiredSpecialVerifications(state, issue, changedFiles);
       state = { ...state, requiredSpecialVerifications: kinds };
       await this.stateStore.save(state);
@@ -912,10 +919,11 @@ export class WorkflowRunner {
     while (true) {
       const cwd = state.worktreePath!;
       const sha = await this.git.headSha(pin);
-      // Filename listing is cheap; the full diff is capture-bounded at the
-      // Git boundary so a large generated change blocks without first
-      // materializing up to the process default in memory.
-      const changedFiles = await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, sha);
+      // Filename listing is capture-bounded at the Git boundary; the full
+      // diff below is capture-bounded too, so a large generated change blocks
+      // without first materializing up to the process default in memory.
+      const changedFiles = await this.boundedChangedFiles(pin, `origin/${this.config.baseBranch}`, sha, issue, state, "Narrow the implementation scope or split the issue before review. No review verdict was recorded.");
+      if (!changedFiles) return null;
       let rawDiff: string;
       try {
         rawDiff = await diffAgainstBase(pin, this.config.baseBranch, this.payloadLimits().diffBytes);
@@ -1143,7 +1151,10 @@ export class WorkflowRunner {
         finalSha = await this.git.isRepositoryClean(pin) ? currentSha : await this.git.commitAll(pin, `Finalize #${issue.number}: ${issue.title}`);
       } else {
         const parent = await this.git.parentSha(pin, "HEAD");
-        const files = await this.git.changedFilesBetween(pin, state.reviewedSha!, currentSha);
+        // The file-boundary proof is required: without it reconciliation must
+        // not proceed. Overflow blocks instead of guessing.
+        const files = await this.boundedChangedFiles(pin, state.reviewedSha!, currentSha, issue, state, "Finalization cannot proceed without its file-boundary proof.");
+        if (!files) return;
         const unexpected = files.filter((file) => !allowed.has(file));
         if (parent !== state.reviewedSha || unexpected.length || !(await this.git.isRepositoryClean(pin))) {
           await this.block(state, issue, `Cannot reconcile finalization safely: expected one clean commit from reviewed SHA ${state.reviewedSha} changing only ${[...allowed].join(" and ")}; found parent ${parent ?? "none"}, files ${files.join(", ") || "none"}.`);
@@ -1187,7 +1198,9 @@ export class WorkflowRunner {
       }
 
       const finalParent = finalSha === state.reviewedSha ? null : await this.git.parentSha(pin, finalSha);
-      const finalFiles = finalSha === state.reviewedSha ? [] : await this.git.changedFilesBetween(pin, state.reviewedSha!, finalSha);
+      // Same file-boundary requirement before publication: no proof, no push.
+      const finalFiles = finalSha === state.reviewedSha ? [] : await this.boundedChangedFiles(pin, state.reviewedSha!, finalSha, issue, state, "Finalization cannot proceed without its file-boundary proof.");
+      if (!finalFiles) return;
       if (finalSha !== state.reviewedSha && (finalParent !== state.reviewedSha || finalFiles.some((file) => !allowed.has(file)))) {
         await this.block(state, issue, `Finalization commit ${finalSha} does not match the reviewed SHA and allowed-record boundary.`);
         return;
@@ -1242,9 +1255,19 @@ export class WorkflowRunner {
     state: RunState,
     issue: GitHubIssue,
     decision: OwnerDecisionRequest,
-    options: RunnerOptions
+    options: RunnerOptions,
+    remediation?: { preserveAdmission: true },
   ): Promise<RunState | null> {
-    state = { ...state, pendingDecision: decision, pendingDecisionComment: undefined, updatedAt: new Date().toISOString() };
+    // Remediation NEEDS_OWNER pauses carry a one-shot admission continuation
+    // for an answer arriving on a later resume. It is set on the state
+    // entering WAITING_FOR_OWNER so both the gate checkpoint and the
+    // acknowledged comment-identity save persist it; a crash after either
+    // save still leaves the admission durable. Plan/implementation callers
+    // pass nothing, so the token is never set outside remediation. A request
+    // with no acknowledged comment identity still cannot resume automatically
+    // (see the throw below and waitForDecision's identity requirement).
+    const gateEntry = remediation?.preserveAdmission ? { pendingRemediationOwnerContinuation: true as const } : {};
+    state = { ...state, ...gateEntry, pendingDecision: decision, pendingDecisionComment: undefined, updatedAt: new Date().toISOString() };
     state = await this.stateStore.transition(state, "WAITING_FOR_OWNER");
     const request = await this.github.comment(
       issue.number,
@@ -1317,6 +1340,31 @@ export class WorkflowRunner {
     const external = boundBlockerForGitHub(reason).text;
     await this.github.comment(issue.number, `## Workflow blocked\n\n${external}\n\nResolve the blocker, then run \`resume\`.`);
     return blocked;
+  }
+
+  /**
+   * Capture-bounded changed-file read. The Git boundary caps filename output
+   * (1 MiB anti-amplification ceiling); overflow maps to a concise content-free
+   * BLOCKED handoff with a site-specific outcome and returns null so callers
+   * stop without a file-boundary proof. Non-overflow errors propagate.
+   */
+  private async boundedChangedFiles(
+    pin: GitPin,
+    fromRef: string,
+    toRef: string,
+    issue: GitHubIssue,
+    state: RunState,
+    outcome: string,
+  ): Promise<string[] | null> {
+    try {
+      return await this.git.changedFilesBetween(pin, fromRef, toRef);
+    } catch (error) {
+      if (error instanceof GitChangedFilesOverflowError) {
+        await this.block(state, issue, changedFilesOverflowBlockReason(CHANGED_FILES_MAX_BYTES, outcome));
+        return null;
+      }
+      throw error;
+    }
   }
 
   /**

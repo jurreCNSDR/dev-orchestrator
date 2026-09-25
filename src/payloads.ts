@@ -367,6 +367,15 @@ export function diffPayloadBlockReason(
 }
 
 /**
+ * Blocker for a changed-file listing that overflowed its capture budget: the
+ * filenames were never materialized, so the reason carries only the budget
+ * plus a site-specific outcome — never filename bytes.
+ */
+export function changedFilesOverflowBlockReason(maxBytes: number, outcome: string): string {
+  return `Changed-file list exceeds the ${maxBytes} byte capture bound during capture. ${outcome}`;
+}
+
+/**
  * Blocker for a diff that overflowed its capture budget: the full bytes were
  * never materialized, so the reason carries only the budget, the file count,
  * and the capped file list — never diff content.

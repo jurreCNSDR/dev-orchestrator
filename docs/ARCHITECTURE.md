@@ -578,7 +578,13 @@ Oversized issue contracts and diffs block with an actionable narrow-or-split
 handoff before any harness call or passing gate; the review full-diff read is
 capture-bounded at the Git boundary (`diffBytes`), and capture overflow maps
 to the same narrow-or-split blocker with the capped file list and no verdict,
-without materializing the full diff or retaining its bytes in the error. Oversized assembled prompts
+without materializing the full diff or retaining its bytes in the error.
+Changed-file listings are capture-bounded too (1 MiB anti-amplification
+ceiling, separate from the review budget): `changedFilesBetween` overflows to
+a concise content-free BLOCKED handoff at every call site (policy
+strengthening, special verification, review, and both finalization
+file-boundary proofs), and finalization never proceeds without its
+file-boundary proof. Oversized assembled prompts
 block for the same reason. Oversized harness decisions/findings are rejected
 before they can become accepted evidence. Malformed harness JSON becomes a
 parse rejection through the same handler; missing/unreadable output files are
@@ -600,9 +606,14 @@ distinction so the first freshly scheduled attempt may run at the budget
 while resumed retries use `>=` exhaustion without invoking workers. A durable
 one-shot owner-continuation token (`pendingRemediationOwnerContinuation`)
 preserves that admission when a `NEEDS_OWNER` answer arrives on a later
-resume; it is consumed before the next harness call, never set at scheduling
+resume; it is set on the state entering `WAITING_FOR_OWNER` so both the gate
+checkpoint and the acknowledged comment-identity save carry it (a crash after
+either save still leaves the admission durable), consumed before the next
+harness call, never set at scheduling
 time, and cleared with pending findings, so interrupted reservations still
-block once exhausted and later rejected retries still enforce `>=`.
+block once exhausted and later rejected retries still enforce `>=`. A gate
+request with no acknowledged comment identity still cannot resume
+automatically.
 Status output keeps only recent failures plus explicit omission counts within
 its byte ceiling. Changelog bodies use the configured public-history budget
 with an assembled-record cap. PR bodies apply an independent conservative

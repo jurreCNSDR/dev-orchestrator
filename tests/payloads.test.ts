@@ -538,6 +538,41 @@ describe("review diff capture boundary", () => {
     const small = await diffAgainstBase(pin, "main", 1024 * 1024);
     expect(small).toContain("small.txt");
   });
+
+  it("bounds the changed-file listing without retaining filenames", async () => {
+    const { changedFilesBetween, GitChangedFilesOverflowError, CHANGED_FILES_MAX_BYTES } = await import("../src/git.js");
+    expect(CHANGED_FILES_MAX_BYTES).toBe(1024 * 1024);
+    const root = await mkdtemp(join(tmpdir(), "payload-names-"));
+    payloadRoots.push(root);
+    const repositoryPath = join(root, "repo");
+    const remotePath = join(root, "origin.git");
+    await mkdir(repositoryPath, { recursive: true });
+    await execa("git", ["init", "--bare", remotePath], { cwd: root });
+    await execa("git", ["init", "-b", "main"], { cwd: repositoryPath });
+    await execa("git", ["config", "user.email", "payload@example.test"], { cwd: repositoryPath });
+    await execa("git", ["config", "user.name", "Payload Test"], { cwd: repositoryPath });
+    await writeFile(join(repositoryPath, "base.txt"), "base\n", "utf8");
+    await execa("git", ["add", "-A"], { cwd: repositoryPath });
+    await execa("git", ["commit", "-m", "base"], { cwd: repositoryPath });
+    await execa("git", ["remote", "add", "origin", remotePath], { cwd: repositoryPath });
+    await execa("git", ["push", "-u", "origin", "main"], { cwd: repositoryPath });
+    const pin = { worktree: repositoryPath, gitDir: join(repositoryPath, ".git") };
+    const longName = `${"a".repeat(70)}.txt`;
+    await writeFile(join(repositoryPath, longName), "changed\n", "utf8");
+    await execa("git", ["add", "-A"], { cwd: repositoryPath });
+    await execa("git", ["commit", "-m", "change"], { cwd: repositoryPath });
+    // Small-but-valid budget over a real listing proves the bound without
+    // generating a megabyte of filenames (min process cap is 46 bytes).
+    const failure = await changedFilesBetween(pin, "origin/main", "HEAD", 64).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(GitChangedFilesOverflowError);
+    expect((failure as Error).message.length).toBeLessThan(1000);
+    expect((failure as Error).message).not.toContain("a".repeat(10));
+    // The default bound still returns ordinary listings.
+    expect(await changedFilesBetween(pin, "origin/main", "HEAD")).toEqual([longName]);
+  });
 });
 
 const payloadRoots: string[] = [];
@@ -572,6 +607,64 @@ describe("workflow payload gates", () => {
     expect(state?.blockedReason).toContain("No review verdict was recorded");
     expect(harness.calls).toContain("implement");
     expect(harness.calls).not.toContain("review");
+    expect(github.createdPullRequests).toHaveLength(0);
+  });
+
+  it("blocks an overflowing changed-file list at the review read without a verdict", async () => {
+    const { GitChangedFilesOverflowError, productionGitOperations } = await import("../src/git.js");
+    const fixture = await createPayloadFixture({});
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness();
+    const github = new PayloadFakeGitHub(fixture.issue);
+    // Earlier reads (policy strengthening, special-verification kinds) use
+    // real data and succeed; only the review-loop read overflows. Call order
+    // in this fixture flow: strengthen (1), special verification (2), review
+    // (3). Delegating the first two to production proves the review catch.
+    let changedFileCalls = 0;
+    const git = {
+      ...productionGitOperations,
+      changedFilesBetween: async (
+        pin: Parameters<typeof productionGitOperations.changedFilesBetween>[0],
+        fromRef: string,
+        toRef?: string,
+      ) => {
+        changedFileCalls += 1;
+        if (changedFileCalls <= 2) {
+          return productionGitOperations.changedFilesBetween(pin, fromRef, toRef);
+        }
+        throw new GitChangedFilesOverflowError(1024 * 1024);
+      },
+    };
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore, git }).runNext();
+    const state = await stateStore.load();
+    expect(changedFileCalls).toBe(3);
+    expect(state?.state).toBe("BLOCKED");
+    expect(state?.blockedReason).toContain("capture bound");
+    expect(state?.blockedReason).not.toContain("implementation.txt");
+    expect(harness.calls).toContain("implement");
+    expect(harness.calls).not.toContain("review");
+    expect(state?.reviews).toHaveLength(0);
+    expect(github.createdPullRequests).toHaveLength(0);
+  });
+
+  it("blocks an overflowing changed-file list before write-capable work", async () => {
+    const { GitChangedFilesOverflowError, productionGitOperations } = await import("../src/git.js");
+    const fixture = await createPayloadFixture({});
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness();
+    const github = new PayloadFakeGitHub(fixture.issue);
+    const git = {
+      ...productionGitOperations,
+      changedFilesBetween: async (): Promise<string[]> => {
+        throw new GitChangedFilesOverflowError(1024 * 1024);
+      },
+    };
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore, git }).runNext();
+    const state = await stateStore.load();
+    expect(state?.state).toBe("BLOCKED");
+    expect(state?.blockedReason).toContain("capture bound");
+    expect(harness.calls).not.toContain("implement");
+    expect(harness.calls).not.toContain("remediate");
     expect(github.createdPullRequests).toHaveLength(0);
   });
 
@@ -884,6 +977,34 @@ describe("workflow payload gates", () => {
     expect(github.createdPullRequests).toHaveLength(1);
   });
 
+  it("survives a crash immediately after the acknowledged owner-gate checkpoint", async () => {
+    const fixture = await createPayloadFixture({ maxReviewCycles: 1 });
+    const statePath = join(fixture.root, "state", "run.json");
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateNeedsOwnerOnce: true });
+    const github = new PayloadDecisionGitHub(fixture.issue, "Yes, proceed");
+    const crashingStore = new CrashAfterGateStateStore(statePath);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore: crashingStore });
+
+    // Crash after the acknowledged WAITING_FOR_OWNER checkpoint is durable.
+    // With the pre-fix two-save sequence this left a valid owner request with
+    // no continuation token; the fixed gate checkpoint carries it.
+    await expect(runner.runNext()).rejects.toThrow(/injected crash after owner gate/i);
+    const checkpoint = await new StateStore(statePath).load();
+    expect(checkpoint?.state).toBe("WAITING_FOR_OWNER");
+    expect(checkpoint?.pendingDecisionComment).toBeDefined();
+    expect(checkpoint?.pendingRemediationFindings).toHaveLength(1);
+    expect(checkpoint?.pendingRemediationOwnerContinuation).toBe(true);
+
+    // Fresh process: new runner over the same durable stores, answer arrives.
+    const freshStore = new StateStore(statePath);
+    const freshRunner = new WorkflowRunner(fixture.config, { github, harness, stateStore: freshStore });
+    await freshRunner.resume({ watch: true, pollSeconds: 0 });
+    const done = await freshStore.load();
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(2);
+    expect(done?.state).toBe("READY_TO_MERGE");
+    expect(github.createdPullRequests).toHaveLength(1);
+  });
+
   it("preserves verification owner-decision admission on a later resume", async () => {
     const fixture = await createPayloadFixture({ maxVerificationRemediations: 1 });
     // Argv form: the string form would quote the -e script into a harmless
@@ -929,6 +1050,22 @@ class PayloadFakeGitHub implements GitHubPort {
 class PayloadDecisionGitHub extends PayloadFakeGitHub {
   constructor(issue: GitHubIssue, private readonly answer: string) { super(issue); }
   override async latestDecision(): Promise<string | null> { return this.answer; }
+}
+
+/**
+ * Crashes immediately after the acknowledged WAITING_FOR_OWNER checkpoint is
+ * durable: the save carrying both the comment identity and the remediation
+ * admission token succeeds, then the process is lost before runNext returns.
+ */
+class CrashAfterGateStateStore extends StateStore {
+  private crashed = false;
+  override async save(state: RunState): Promise<void> {
+    await super.save(state);
+    if (!this.crashed && state.state === "WAITING_FOR_OWNER" && state.pendingDecisionComment && state.pendingRemediationOwnerContinuation) {
+      this.crashed = true;
+      throw new Error("injected crash after owner gate checkpoint");
+    }
+  }
 }
 
 class PayloadFakeHarness {
