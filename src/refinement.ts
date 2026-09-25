@@ -9,6 +9,7 @@ import { compileIssueExecutionPolicy, findWorkflowPolicyWeakenings } from "./wor
 import { resolveModelProfile } from "./model-policy.js";
 import { validateRefinementResult } from "./harness.js";
 import { boundIssueContract, checkPromptBudget, resolvePayloadLimits } from "./payloads.js";
+import { HarnessOutputOverflowError } from "./harness.js";
 import type { RefinementResult } from "./types.js";
 
 export interface RefinementOptions {
@@ -49,11 +50,19 @@ export async function refineIssue(
   if (overBudget) {
     throw new Error(`${overBudget} Narrow the issue scope or split it before refining.`);
   }
-  const result = validateRefinementResult(await dependencies.harness.refine(
-    config.repositoryPath,
-    prompt,
-    resolveModelProfile("refine", policy, config.modelPolicy)
-  ));
+  let result: RefinementResult;
+  try {
+    result = validateRefinementResult(await dependencies.harness.refine(
+      config.repositoryPath,
+      prompt,
+      resolveModelProfile("refine", policy, config.modelPolicy)
+    ));
+  } catch (error) {
+    if (error instanceof HarnessOutputOverflowError) {
+      throw new Error(`${error.message} Narrow the issue scope or split it before refining.`);
+    }
+    throw error;
+  }
   if (boundedIssue.truncated && result.status === "READY") {
     throw new Error(
       `Refinement input exceeded the ${payloadLimits.issueBodyBytes} byte issue budget ` +

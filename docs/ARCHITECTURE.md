@@ -256,9 +256,13 @@ owner decisions are never truncated. Prompt, diff and workflow-evidence
 payloads have additional configured ceilings (`payloadLimits` in
 `workflow.yml`, defaults in `src/payloads.ts`): 32 KiB issue contracts,
 128 KiB diffs, 256 KiB assembled prompts, 16 KiB finding/decision fields,
-8 KiB status output and 4 KiB public-history summaries. Policy parsing uses
+8 KiB status output and 4 KiB public-history summaries. Finding/decision
+acceptance is clamped to the durable 16 KiB per-string ceiling, so validated
+harness output always survives persistence untruncated. Policy parsing uses
 the complete issue body; bounding applies to prompt construction, durable
-evidence and operator/public output. Publication states require passing evidence
+evidence and operator/public output. Harness output files are read bounded
+(1 MiB) before parsing, and stage schemas enforce the durable string and
+collection ceilings. Publication states require passing evidence
 matching the implementation SHA, applicable review/special gates and complete
 execution; merge-ready/completed states also require final SHA and PR metadata.
 Conditional special-verification gate selection is persisted. Decision consumption
@@ -565,16 +569,23 @@ criteria, verification requirements, dependencies, risk and goal preserved
 first) with explicit original/retained/omitted-section metadata. Diffs keep
 the changed-file list visible when the body is cut. Every truncation carries
 a deterministic `...[payload truncated by dev-orchestrator...]...` marker
-without splitting UTF-8 characters.
+without splitting UTF-8 characters. Metadata and body share one byte budget:
+headings and file paths are capped with omission counts, so every bounded
+output holds its exact ceiling including tiny budgets. The external GitHub
+blocker comment is capped independently (8 KiB) below the durable copy.
 
 Oversized issue contracts and diffs block with an actionable narrow-or-split
 handoff before any harness call or passing gate; oversized assembled prompts
 block for the same reason. Oversized harness decisions/findings are rejected
-before they can become accepted evidence. Status output keeps only recent
-failures plus explicit omission counts within its byte ceiling. Changelog and
-PR bodies reference evidence (check names, gate outcomes, bounded summaries
-and material follow-up titles) without duplicating command output, finding
-evidence or owner answers.
+before they can become accepted evidence. Rejected write-capable output
+(implementation/remediation) records the ambiguous-write condition when the
+tree changed, so resume enforces inspection and cleanup before another worker
+is invoked, and the attempt is charged against the remediation budget.
+Status output keeps only recent failures plus explicit omission counts within
+its byte ceiling. Changelog and PR bodies reference evidence (check names,
+gate outcomes, bounded summaries and capped follow-up titles) within the
+configured public-history budget, including an assembled-record cap, without
+duplicating command output, finding evidence or owner answers.
 
 ---
 

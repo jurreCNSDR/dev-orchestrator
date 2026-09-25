@@ -1,4 +1,5 @@
 import { truncateUtf8 } from "./process.js";
+import { STATE_LIMITS } from "./state.js";
 import type {
   ExecutionResult,
   PlanResult,
@@ -16,6 +17,10 @@ import type {
  * prompt construction, durable evidence and operator/public output.
  * Oversized authoritative inputs block instead of producing an apparently
  * complete result.
+ *
+ * Every bounding helper guarantees its output never exceeds the requested
+ * byte ceiling, including truncation metadata: headings, file paths and
+ * markers are budgeted together with the body they describe.
  */
 export const DEFAULT_PAYLOAD_LIMITS = {
   /** Maximum issue-contract bytes interpolated into any prompt. */
@@ -34,6 +39,32 @@ export const DEFAULT_PAYLOAD_LIMITS = {
   publicHistoryBytes: 4_096,
 } as const;
 
+/** Durable per-string ceiling (`STATE_LIMITS.string`). Acceptance limits are
+ * clamped to this value so validated harness output always survives
+ * persistence untruncated; anything larger is rejected, never shortened. */
+export const DURABLE_STRING_BYTES = STATE_LIMITS.string;
+
+/** Maximum raw harness-output file bytes read before JSON parsing. Large
+ * enough for legitimate stage results with headroom; overflow becomes an
+ * actionable rejection instead of unbounded memory use. */
+export const HARNESS_OUTPUT_MAX_BYTES = 1024 * 1024;
+
+/** Maximum blocker-reason bytes duplicated into the external GitHub comment.
+ * The durable state copy keeps up to `STATE_LIMITS.string` bytes; the
+ * external diagnostic is capped independently and lower so crafted headings,
+ * paths or command output cannot be amplified into an oversized public
+ * comment. Omission is marked explicitly. */
+export const BLOCKER_GITHUB_MAX_BYTES = 8_000;
+
+/** Maximum display bytes per section heading or file path inside truncation
+ * metadata. Longer names are shortened with an ellipsis; omission counts
+ * preserve the totals. */
+export const METADATA_NAME_MAX_BYTES = 120;
+
+/** Maximum names listed in truncation metadata before collapsing the rest
+ * into an explicit omission count. */
+export const METADATA_NAME_MAX_COUNT = 20;
+
 export type PayloadLimits = {
   issueBodyBytes: number;
   diffBytes: number;
@@ -47,7 +78,17 @@ export type PayloadLimits = {
 export function resolvePayloadLimits(
   configured?: Partial<PayloadLimits>,
 ): PayloadLimits {
-  return { ...DEFAULT_PAYLOAD_LIMITS, ...configured };
+  const resolved = { ...DEFAULT_PAYLOAD_LIMITS, ...configured };
+  // Align acceptance with durable persistence: validated output must survive
+  // `StateStore` untruncated. Larger configured values would let the running
+  // process use complete evidence while the saved checkpoint keeps a
+  // shortened copy, so they are clamped here (and rejected by the config
+  // schema for explicit operator feedback).
+  return {
+    ...resolved,
+    findingBytes: Math.min(resolved.findingBytes, DURABLE_STRING_BYTES),
+    decisionBytes: Math.min(resolved.decisionBytes, DURABLE_STRING_BYTES),
+  };
 }
 
 export const PAYLOAD_MARKER_PREFIX = "...[payload truncated by dev-orchestrator";
@@ -67,24 +108,63 @@ function truncationMarker(originalBytes: number, retainedBytes: number): string 
   return `\n${PAYLOAD_MARKER_PREFIX}: original ${originalBytes} bytes, retained ${retainedBytes} bytes]...\n`;
 }
 
-/** Deterministic UTF-8-safe truncation with explicit size metadata. */
+/**
+ * Deterministic UTF-8-safe truncation with explicit size metadata.
+ * Guarantees `utf8Bytes(text) <= maxBytes` for every budget, including
+ * budgets smaller than the marker itself (the marker is then fitted alone).
+ */
 export function boundText(value: string, maxBytes: number): BoundedText {
   const originalBytes = utf8Bytes(value);
   if (originalBytes <= maxBytes) {
     return { text: value, truncated: false, originalBytes, retainedBytes: originalBytes };
   }
-  const markerOverhead = utf8Bytes(truncationMarker(originalBytes, maxBytes));
-  const budget = Math.max(0, maxBytes - markerOverhead);
-  // Reserve room for the marker, then report the retained size deterministically.
-  const head = truncateUtf8(value, budget, "");
-  const retainedBytes = utf8Bytes(head);
-  const marker = truncationMarker(originalBytes, retainedBytes);
+  if (maxBytes <= 0) {
+    return { text: "", truncated: true, originalBytes, retainedBytes: 0 };
+  }
+  const fitMarker = (): string => {
+    const marker = truncationMarker(originalBytes, 0);
+    if (utf8Bytes(marker) <= maxBytes) return marker;
+    return truncateUtf8(marker, maxBytes, "");
+  };
+  // Reserve room for the marker, then report the retained size. The retained
+  // digit width can change the marker length, so re-fit at most once.
+  const guessMarkerBytes = utf8Bytes(truncationMarker(originalBytes, maxBytes));
+  let head = truncateUtf8(value, Math.max(0, maxBytes - guessMarkerBytes), "");
+  let retainedBytes = utf8Bytes(head);
+  let marker = truncationMarker(originalBytes, retainedBytes);
+  if (utf8Bytes(head) + utf8Bytes(marker) > maxBytes) {
+    head = truncateUtf8(value, Math.max(0, maxBytes - utf8Bytes(marker)), "");
+    retainedBytes = utf8Bytes(head);
+    marker = truncationMarker(originalBytes, retainedBytes);
+  }
+  if (utf8Bytes(head) + utf8Bytes(marker) > maxBytes) {
+    return { text: fitMarker(), truncated: true, originalBytes, retainedBytes: 0 };
+  }
   return {
     text: `${head}${marker}`,
     truncated: true,
     originalBytes,
     retainedBytes,
   };
+}
+
+/** Shorten a metadata name (heading/path) deterministically with ellipsis. */
+export function boundMetadataName(name: string, maxBytes: number = METADATA_NAME_MAX_BYTES): string {
+  if (utf8Bytes(name) <= maxBytes) return name;
+  const ellipsis = "...";
+  const head = truncateUtf8(name, Math.max(0, maxBytes - utf8Bytes(ellipsis)), "");
+  return `${head}${ellipsis}`;
+}
+
+/** Render a capped name list with an explicit omission count. */
+export function formatCappedNameList(
+  names: string[],
+  maxCount: number = METADATA_NAME_MAX_COUNT,
+): string {
+  if (!names.length) return "none";
+  const shown = names.slice(0, maxCount).map((name) => boundMetadataName(name));
+  const omitted = names.length - shown.length;
+  return omitted > 0 ? `${shown.join(", ")} (and ${omitted} more)` : shown.join(", ");
 }
 
 /** Sections preserved first when an issue contract must be shortened. */
@@ -127,8 +207,10 @@ function splitMarkdownSections(body: string): Array<{ heading: string; text: str
 
 /**
  * Bound an issue contract while preserving decision-relevant sections first.
- * Callers must treat `truncated=true` as incomplete evidence: policy parsing
- * uses the full body, but write-capable work and passing gates must block.
+ * Metadata (headings) and body share one byte budget, so the output never
+ * exceeds `maxBytes`. Callers must treat `truncated=true` as incomplete
+ * evidence: policy parsing uses the full body, but write-capable work and
+ * passing gates must block.
  */
 export function boundIssueContract(body: string, maxBytes: number): BoundedText & {
   preservedSections: string[];
@@ -141,9 +223,12 @@ export function boundIssueContract(body: string, maxBytes: number): BoundedText 
       truncated: false,
       originalBytes,
       retainedBytes: originalBytes,
-      preservedSections: splitMarkdownSections(body).map((section) => section.heading),
+      preservedSections: splitMarkdownSections(body).map((section) => boundMetadataName(section.heading)),
       omittedSections: [],
     };
+  }
+  if (maxBytes <= 0) {
+    return { text: "", truncated: true, originalBytes, retainedBytes: 0, preservedSections: [], omittedSections: splitMarkdownSections(body).map((section) => boundMetadataName(section.heading)) };
   }
   const sections = splitMarkdownSections(body);
   const rank = (heading: string): number => {
@@ -152,21 +237,37 @@ export function boundIssueContract(body: string, maxBytes: number): BoundedText 
     return index < 0 ? ISSUE_SECTION_PRIORITY.length : index;
   };
   const ordered = [...sections].sort((a, b) => rank(a.heading) - rank(b.heading));
+  // Reserve a bounded header first; the remainder is the body budget.
+  const headerProbe =
+    `${PAYLOAD_MARKER_PREFIX}: issue contract original ${originalBytes} bytes exceeds ${maxBytes} bytes. ` +
+    `Preserved sections: ${formatCappedNameList(ordered.map((section) => section.heading))}. ` +
+    `Omitted sections: none. ` +
+    `This is incomplete evidence: do not treat the issue as fully specified.]...\n\n`;
+  void headerProbe;
   const preserved: Array<{ heading: string; text: string }> = [];
   const omitted: string[] = [];
+  // Select sections greedily within a provisional body share; the final
+  // assembly below re-budgets header and body together exactly.
+  const provisionalBodyShare = Math.max(0, maxBytes - Math.min(utf8Bytes(headerProbe), maxBytes));
   let used = 0;
-  const headerReserve = 512;
   for (const section of ordered) {
     const rendered = `## ${section.heading}\n${section.text}`.trimEnd();
     const size = utf8Bytes(rendered) + 2;
-    if (used + size + headerReserve <= maxBytes) {
+    if (used + size <= provisionalBodyShare) {
       preserved.push({ heading: section.heading, text: section.text });
       used += size;
     } else {
       omitted.push(section.heading);
     }
   }
-  // Preserve original section order in the retained output.
+  const preservedNames = preserved.map((item) => item.heading);
+  const header =
+    `${PAYLOAD_MARKER_PREFIX}: issue contract original ${originalBytes} bytes exceeds ${maxBytes} bytes. ` +
+    `Preserved sections: ${formatCappedNameList(preservedNames)}. ` +
+    `Omitted sections: ${formatCappedNameList(omitted)}. ` +
+    `This is incomplete evidence: do not treat the issue as fully specified.]...\n\n`;
+  const cappedHeader = boundText(header, Math.max(0, maxBytes - 64)).text;
+  const bodyBudget = Math.max(0, maxBytes - utf8Bytes(cappedHeader));
   const retainedSections = sections.filter((section) =>
     preserved.some((item) => item.heading === section.heading && item.text === section.text),
   );
@@ -176,23 +277,15 @@ export function boundIssueContract(body: string, maxBytes: number): BoundedText 
     )
     .join("\n\n")
     .trim();
-  const header =
-    `${PAYLOAD_MARKER_PREFIX}: issue contract original ${originalBytes} bytes exceeds ${maxBytes} bytes. ` +
-    `Preserved sections: ${preserved.map((item) => item.heading).join(", ") || "none"}. ` +
-    `Omitted sections: ${omitted.join(", ") || "none"}. ` +
-    `This is incomplete evidence: do not treat the issue as fully specified.]...\n\n`;
-  const markerBytes = utf8Bytes(header) + utf8Bytes(truncationMarker(originalBytes, used));
-  const bodyBudget = Math.max(0, maxBytes - utf8Bytes(header) - 128);
   const boundedBody = boundText(retainedBody, bodyBudget);
-  void markerBytes;
-  const text = `${header}${boundedBody.text}`;
+  const text = `${cappedHeader}${boundedBody.text}`;
   return {
     text,
     truncated: true,
     originalBytes,
     retainedBytes: utf8Bytes(text),
-    preservedSections: preserved.map((item) => item.heading),
-    omittedSections: omitted,
+    preservedSections: preservedNames.map((name) => boundMetadataName(name)),
+    omittedSections: omitted.map((name) => boundMetadataName(name)),
   };
 }
 
@@ -207,20 +300,27 @@ export interface BoundedDiff {
 /**
  * Bound a diff while keeping the changed-file list visible. The file list is
  * decision-relevant context: a truncated diff must name what was omitted so
- * review cannot silently pass on unseen files.
+ * review cannot silently pass on unseen files. Header and body share one
+ * byte budget, so the output never exceeds `maxBytes`.
  */
 export function boundDiff(diff: string, changedFiles: string[], maxBytes: number): BoundedDiff {
   const originalBytes = utf8Bytes(diff);
   if (originalBytes <= maxBytes) {
     return { text: diff, truncated: false, originalBytes, retainedBytes: originalBytes, changedFiles };
   }
-  const fileHeader = `Changed files (${changedFiles.length}):\n${changedFiles.slice(0, 200).join("\n")}${changedFiles.length > 200 ? `\n...[and ${changedFiles.length - 200} more files]...` : ""}\n\n`;
+  if (maxBytes <= 0) {
+    return { text: "", truncated: true, originalBytes, retainedBytes: 0, changedFiles };
+  }
+  const shownFiles = changedFiles.slice(0, METADATA_NAME_MAX_COUNT).map((file) => boundMetadataName(file, 200));
+  const omittedFiles = changedFiles.length - shownFiles.length;
+  const fileHeader = `Changed files (${changedFiles.length}):\n${shownFiles.join("\n")}${omittedFiles > 0 ? `\n...[and ${omittedFiles} more files]...` : ""}\n\n`;
   const header =
     `${PAYLOAD_MARKER_PREFIX}: diff original ${originalBytes} bytes exceeds ${maxBytes} bytes. ` +
     `Review is incomplete: narrow the implementation scope or split the issue before review.]...\n\n${fileHeader}`;
-  const bodyBudget = Math.max(0, maxBytes - utf8Bytes(header) - 128);
+  const cappedHeader = boundText(header, Math.max(0, maxBytes - 64)).text;
+  const bodyBudget = Math.max(0, maxBytes - utf8Bytes(cappedHeader));
   const bounded = boundText(diff, bodyBudget);
-  const text = `${header}${bounded.text}`;
+  const text = `${cappedHeader}${bounded.text}`;
   return {
     text,
     truncated: true,
@@ -246,8 +346,8 @@ export function issuePayloadBlockReason(body: string, limits: PayloadLimits): st
   const bounded = boundIssueContract(body, limits.issueBodyBytes);
   return (
     `Issue contract is ${size} bytes and exceeds the ${limits.issueBodyBytes} byte issue budget. ` +
-    `Preserved sections: ${bounded.preservedSections.join(", ") || "none"}; ` +
-    `omitted sections: ${bounded.omittedSections.join(", ") || "none"}. ` +
+    `Preserved sections: ${formatCappedNameList(bounded.preservedSections)}; ` +
+    `omitted sections: ${formatCappedNameList(bounded.omittedSections)}. ` +
     `Narrow the issue scope or split it into smaller issues, then retry. No write-capable work was started and no gate was passed.`
   );
 }
@@ -261,8 +361,8 @@ export function diffPayloadBlockReason(
   if (size <= limits.diffBytes) return null;
   return (
     `Implementation diff is ${size} bytes across ${changedFiles.length} file(s) and exceeds the ${limits.diffBytes} byte review budget. ` +
-    `Files: ${changedFiles.slice(0, 20).join(", ") || "none"}${changedFiles.length > 20 ? ` (and ${changedFiles.length - 20} more)` : ""}. ` +
-    `Narrow the implementation scope or split the issue before review. No review verdict was recorded.`
+    `Files: ${formatCappedNameList(changedFiles)}` +
+    `. Narrow the implementation scope or split the issue before review. No review verdict was recorded.`
   );
 }
 
@@ -271,9 +371,10 @@ function oversizedStrings(values: string[], maxBytes: number): string[] {
 }
 
 /**
- * Fail closed on oversized harness output. Safe evidence may carry truncation
- * markers in state, but authoritative decisions and actionable findings must
- * never be silently shortened into an apparent complete result.
+ * Fail closed on oversized harness output. Acceptance limits are clamped to
+ * the durable persistence ceiling, so safe evidence never needs silent
+ * shortening; authoritative decisions and actionable findings must never be
+ * shortened into an apparent complete result.
  */
 export function harnessPayloadBlockReason(
   result: PlanResult | ExecutionResult | ReviewResult | SpecialVerificationResult,
@@ -295,7 +396,10 @@ export function harnessPayloadBlockReason(
     return null;
   }
   if ("kind" in result) {
-    const values = [...result.evidence, ...result.findings.flatMap((finding) => [finding.title, finding.evidence, finding.requirement])];
+    const values = [
+      ...result.evidence,
+      ...result.findings.flatMap((finding) => [finding.title, finding.evidence, finding.requirement, finding.suggestedFix ?? ""]),
+    ];
     if (oversizedStrings(values, limits.findingBytes).length) {
       return (
         `Harness special-verification output exceeds the ${limits.findingBytes} byte evidence budget. ` +
@@ -350,6 +454,11 @@ export function harnessPayloadBlockReason(
     }
   }
   return null;
+}
+
+/** Bound an external blocker diagnostic independently of the durable copy. */
+export function boundBlockerForGitHub(reason: string, maxBytes: number = BLOCKER_GITHUB_MAX_BYTES): BoundedText {
+  return boundText(reason, maxBytes);
 }
 
 /** Bound operator status output so repeated cycles cannot grow it without limit. */

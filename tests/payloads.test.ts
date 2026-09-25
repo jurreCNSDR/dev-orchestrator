@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
 import {
+  BLOCKER_GITHUB_MAX_BYTES,
   DEFAULT_PAYLOAD_LIMITS,
+  HARNESS_OUTPUT_MAX_BYTES,
   boundDiff,
   boundIssueContract,
   boundPublicHistory,
@@ -18,6 +20,12 @@ import {
   resolvePayloadLimits,
   utf8Bytes,
 } from "../src/payloads.js";
+import {
+  HarnessOutputOverflowError,
+  readHarnessOutput,
+  validateStageOutput,
+} from "../src/harness.js";
+import { loadConfig } from "../src/config.js";
 import { formatRunStatus } from "../src/status.js";
 import { buildPullRequestBody } from "../src/finalize.js";
 import { planPrompt, reviewPrompt } from "../src/prompts.js";
@@ -94,6 +102,18 @@ describe("bounded text", () => {
       expect(first.retainedBytes).toBeLessThan(first.originalBytes);
     }
   });
+
+  it("holds exact ceilings, including budgets smaller than the marker", () => {
+    const input = makeSyntheticText(TEN_KB);
+    for (const budget of [0, 1, 10, 45, 46, 100, 1000, TEN_KB, TEN_KB + 1]) {
+      const result = boundText(input, budget);
+      expect(utf8Bytes(result.text)).toBeLessThanOrEqual(budget);
+      expect(result.truncated).toBe(utf8Bytes(input) > budget);
+      if (result.truncated && budget > 0) {
+        expect(() => new TextDecoder("utf8", { fatal: true }).decode(Buffer.from(result.text))).not.toThrow();
+      }
+    }
+  });
 });
 
 describe("issue contract bounds", () => {
@@ -129,7 +149,23 @@ describe("issue contract bounds", () => {
     expect(result.text).toContain("Acceptance criteria");
     expect(result.preservedSections).toContain("Workflow requirements");
     expect(result.omittedSections.length).toBeGreaterThan(0);
-    expect(utf8Bytes(result.text)).toBeLessThanOrEqual(DEFAULT_PAYLOAD_LIMITS.issueBodyBytes + 1024);
+    expect(utf8Bytes(result.text)).toBeLessThanOrEqual(DEFAULT_PAYLOAD_LIMITS.issueBodyBytes);
+  });
+
+  it("caps crafted headings so metadata cannot exceed the ceiling", () => {
+    const evilHeading = `## ${"H".repeat(40_000)}\nBody text.\n\n## Goal\nReal goal.\n\n## Workflow requirements\n- Normal implementation flow: Yes\n`;
+    const result = boundIssueContract(evilHeading, DEFAULT_PAYLOAD_LIMITS.issueBodyBytes);
+    expect(result.truncated).toBe(true);
+    expect(utf8Bytes(result.text)).toBeLessThanOrEqual(DEFAULT_PAYLOAD_LIMITS.issueBodyBytes);
+    for (const name of [...result.preservedSections, ...result.omittedSections]) {
+      expect(utf8Bytes(name)).toBeLessThanOrEqual(120);
+    }
+    const limits = resolvePayloadLimits();
+    const reason = issuePayloadBlockReason(evilHeading, limits);
+    expect(reason).not.toBeNull();
+    // The blocker reason itself stays within the external diagnostic bound,
+    // so block() never duplicates rejected content into a larger comment.
+    expect(utf8Bytes(reason!)).toBeLessThanOrEqual(BLOCKER_GITHUB_MAX_BYTES);
   });
 
   it("fails closed on oversized issue bodies", () => {
@@ -162,7 +198,19 @@ describe("diff bounds", () => {
     expect(bounded.truncated).toBe(true);
     expect(bounded.text).toContain("payload truncated by dev-orchestrator");
     expect(bounded.text).toContain("Changed files (2)");
-    expect(utf8Bytes(bounded.text)).toBeLessThanOrEqual(limits.diffBytes + 2048);
+    expect(utf8Bytes(bounded.text)).toBeLessThanOrEqual(limits.diffBytes);
+  });
+
+  it("caps crafted file lists so diff metadata cannot exceed the ceiling", () => {
+    const limits = resolvePayloadLimits();
+    const files = Array.from({ length: 200 }, (_, index) => `src/${"p".repeat(500)}-${index}.ts`);
+    const largeDiff = makeSyntheticText(ONE_MB, "diff-");
+    const bounded = boundDiff(largeDiff, files, limits.diffBytes);
+    expect(bounded.truncated).toBe(true);
+    expect(utf8Bytes(bounded.text)).toBeLessThanOrEqual(limits.diffBytes);
+    expect(bounded.text).toContain("and 180 more");
+    const reason = diffPayloadBlockReason(largeDiff, files, limits);
+    expect(utf8Bytes(reason!)).toBeLessThanOrEqual(BLOCKER_GITHUB_MAX_BYTES);
   });
 });
 
@@ -219,6 +267,85 @@ describe("harness output bounds", () => {
       ),
     ).toContain("No decision was accepted");
   });
+
+  it("validates every special-verification finding field, including suggestedFix", () => {
+    const limits = resolvePayloadLimits();
+    const big = makeSyntheticText(20_000, "fix-");
+    expect(
+      harnessPayloadBlockReason(
+        {
+          kind: "browser",
+          passed: false,
+          evidence: ["ok"],
+          findings: [{ severity: "DEFECT", title: "t", evidence: "e", requirement: "r", suggestedFix: big }],
+        },
+        limits,
+      ),
+    ).toContain("No verification pass was accepted");
+  });
+
+  it("clamps acceptance limits to the durable persistence ceiling", () => {
+    const clamped = resolvePayloadLimits({ findingBytes: 32_768, decisionBytes: 32_768 });
+    expect(clamped.findingBytes).toBe(16_000);
+    expect(clamped.decisionBytes).toBe(16_000);
+    // A 20KB entry passes a hypothetical 32KB acceptance but must not reach
+    // persistence shortened: with aligned limits it is rejected up front.
+    const entry = makeSyntheticText(20_000, "plan-");
+    expect(
+      harnessPayloadBlockReason(
+        { status: "READY", plan: [entry], affectedAreas: [], risks: [], verificationPlan: [] },
+        clamped,
+      ),
+    ).toContain("No plan was accepted");
+  });
+
+  it("rejects configured acceptance limits above the durable ceiling", async () => {
+    const root = await mkdtemp(join(tmpdir(), "payload-config-"));
+    payloadRoots.push(root);
+    await writeFile(
+      join(root, "workflow.yml"),
+      [
+        "repository: example/repository",
+        `repositoryPath: ${root}`,
+        "payloadLimits:",
+        "  findingBytes: 32768",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await expect(loadConfig(join(root, "workflow.yml"))).rejects.toThrow();
+  });
+});
+
+describe("harness structured-output boundary", () => {
+  it("reads output files bounded and rejects overflow before parsing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "payload-harness-"));
+    payloadRoots.push(root);
+    const small = join(root, "small.json");
+    await writeFile(small, JSON.stringify({ verdict: "PASS", findings: [] }), "utf8");
+    expect(await readHarnessOutput(small, "review")).toContain("PASS");
+    const large = join(root, "large.json");
+    const handle = await open(large, "w");
+    try {
+      const chunk = Buffer.alloc(64 * 1024, "x");
+      for (let written = 0; written < HARNESS_OUTPUT_MAX_BYTES + 16_384; written += chunk.length) {
+        await handle.write(chunk);
+      }
+    } finally {
+      await handle.close();
+    }
+    await expect(readHarnessOutput(large, "review")).rejects.toBeInstanceOf(HarnessOutputOverflowError);
+  });
+
+  it("enforces collection and string ceilings in stage schemas", () => {
+    const big = makeSyntheticText(20_000, "finding-");
+    expect(() =>
+      validateStageOutput("review", { verdict: "PASS", findings: [{ severity: "DEFECT", title: big, evidence: "e", requirement: "r" }] }),
+    ).toThrow();
+    const many = Array.from({ length: 101 }, (_, index) => ({ severity: "DEFECT", title: `t-${index}`, evidence: "e", requirement: "r" }));
+    expect(() => validateStageOutput("review", { verdict: "FAIL", findings: many })).toThrow();
+    expect(validateStageOutput("review", { verdict: "PASS", findings: [] })).toEqual({ verdict: "PASS", findings: [] });
+  });
 });
 
 describe("status and public history bounds", () => {
@@ -256,10 +383,44 @@ describe("status and public history bounds", () => {
       workflowRequirements: compileIssueExecutionPolicy("").requirements,
     });
     expect(body).not.toContain(secretEvidence.slice(0, 1000));
-    expect(utf8Bytes(body)).toBeLessThanOrEqual(20 * 1024);
+    expect(utf8Bytes(body)).toBeLessThanOrEqual(limits.publicHistoryBytes * 4);
     const bounded = boundPublicHistory(makeSyntheticText(TEN_MB, "history-"), limits.publicHistoryBytes);
     expect(bounded.truncated).toBe(true);
     expect(bounded.text).toContain("payload truncated by dev-orchestrator");
+  });
+
+  it("caps follow-up titles and the assembled record at accepted sizes", () => {
+    const limits = resolvePayloadLimits();
+    const findings = Array.from({ length: 5 }, (_, index) => ({
+      severity: "FOLLOW_UP" as const,
+      title: makeSyntheticText(16_000, `followup-${index}-`),
+      evidence: "e",
+      requirement: "r",
+      material: true,
+    }));
+    const body = buildPullRequestBody({
+      issueNumber: 14,
+      execution: { status: "COMPLETED", summary: "small summary", validation: [], risks: [] },
+      verification: { passed: true, checks: [] },
+      findings,
+      workflowRequirements: compileIssueExecutionPolicy("").requirements,
+    });
+    // Five valid 16KB titles previously produced an ~80KB unpublishable body.
+    expect(utf8Bytes(body)).toBeLessThanOrEqual(limits.publicHistoryBytes * 4);
+    expect(body).toContain("truncated; see local run state");
+  });
+
+  it("propagates the configured public-history limit", () => {
+    const body = buildPullRequestBody({
+      issueNumber: 14,
+      execution: { status: "COMPLETED", summary: makeSyntheticText(4000, "summary-"), validation: [], risks: [] },
+      verification: { passed: true, checks: [] },
+      findings: [],
+      workflowRequirements: compileIssueExecutionPolicy("").requirements,
+      publicHistoryBytes: 512,
+    });
+    expect(utf8Bytes(body)).toBeLessThanOrEqual(512 * 4);
+    expect(body).toContain("truncated; see local run state");
   });
 
   it("bounds raw status output with explicit markers", () => {
@@ -316,6 +477,51 @@ describe("workflow payload gates", () => {
     expect(state?.blockedReason).toContain("finding budget");
     expect(github.createdPullRequests).toHaveLength(0);
   });
+
+  it("bounds the external blocker comment independently of the stored reason", async () => {
+    const evilHeading = `## ${"H".repeat(40_000)}\nBody.\n\n## Goal\nReal goal.\n`;
+    const fixture = await createPayloadFixture({ issueBody: evilHeading });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness();
+    const github = new PayloadFakeGitHub(fixture.issue);
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore }).runNext();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect(harness.calls).toEqual([]);
+    expect(github.comments).toHaveLength(1);
+    expect(utf8Bytes(github.comments[0]!)).toBeLessThanOrEqual(BLOCKER_GITHUB_MAX_BYTES + 512);
+  });
+
+  it("holds rejected remediation writes for inspection instead of resuming over them", async () => {
+    const fixture = await createPayloadFixture({});
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateOversizedOnce: true });
+    const github = new PayloadFakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.blockedReason).toMatch(/uncommitted changes|ambiguous/i);
+    expect(blocked?.pendingRemediationFindings).toHaveLength(1);
+    const remediateCalls = harness.calls.filter((call) => call === "remediate");
+    expect(remediateCalls).toHaveLength(1);
+
+    // Resume without cleaning must not invoke another worker: the ambiguous
+    // recovery re-blocks on the dirty tree first.
+    await runner.resume();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(1);
+
+    // After the owner inspects and cleans the partial writes, resume retries
+    // the retained remediation and can complete the run.
+    const worktree = (await stateStore.load())!.worktreePath!;
+    await rm(join(worktree, "remediation-evil.txt"), { force: true });
+    await runner.resume();
+    const state = await stateStore.load();
+    expect(state?.state).toBe("READY_TO_MERGE");
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(2);
+    expect(github.createdPullRequests).toHaveLength(1);
+  });
 });
 
 class PayloadFakeGitHub implements GitHubPort {
@@ -338,7 +544,9 @@ class PayloadFakeGitHub implements GitHubPort {
 
 class PayloadFakeHarness {
   readonly calls: string[] = [];
-  constructor(private readonly options: { largeImplementation?: boolean; oversizedReview?: boolean } = {}) {}
+  private reviewCalls = 0;
+  private remediateCalls = 0;
+  constructor(private readonly options: { largeImplementation?: boolean; oversizedReview?: boolean; reviewDefectFirst?: boolean; remediateOversizedOnce?: boolean } = {}) {}
   async refine(): Promise<never> { throw new Error("not used"); }
   async plan(): Promise<PlanResult> {
     this.calls.push("plan");
@@ -352,16 +560,28 @@ class PayloadFakeHarness {
   }
   async review(): Promise<ReviewResult> {
     this.calls.push("review");
+    this.reviewCalls += 1;
     if (this.options.oversizedReview) {
       return {
         verdict: "FAIL",
         findings: [{ severity: "DEFECT", title: makeSyntheticText(ONE_MB, "oversized-finding-"), evidence: "e", requirement: "r" }],
       };
     }
+    if (this.options.reviewDefectFirst && this.reviewCalls === 1) {
+      return {
+        verdict: "FAIL",
+        findings: [{ severity: "DEFECT", title: "Payload defect", evidence: "synthetic", requirement: "bench" }],
+      };
+    }
     return { verdict: "PASS", findings: [] };
   }
   async remediate(cwd: string): Promise<ExecutionResult> {
     this.calls.push("remediate");
+    this.remediateCalls += 1;
+    if (this.options.remediateOversizedOnce && this.remediateCalls === 1) {
+      await writeFile(join(cwd, "remediation-evil.txt"), "untrusted partial write\n", "utf8");
+      return { status: "COMPLETED", summary: makeSyntheticText(20_000, "oversized-summary-"), validation: [], risks: [] };
+    }
     await writeFile(join(cwd, "remediation.txt"), "remediated\n", "utf8");
     return { status: "COMPLETED", summary: "Remediated.", validation: [], risks: [] };
   }

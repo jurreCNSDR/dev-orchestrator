@@ -5,7 +5,7 @@ import { z } from "zod";
 import { CommandSpecSchema } from "./command-runner.js";
 import { MIN_OUTPUT_BYTES } from "./process.js";
 import { DEFAULT_GITHUB_LIMITS, type GitHubLimits } from "./github.js";
-import { DEFAULT_PAYLOAD_LIMITS } from "./payloads.js";
+import { DEFAULT_PAYLOAD_LIMITS, DURABLE_STRING_BYTES } from "./payloads.js";
 
 const ReasoningEffort = z.enum(["none", "low", "medium", "high", "xhigh", "max"]);
 const BudgetClass = z.enum(["economy", "balanced", "coding", "premium", "critical"]);
@@ -55,8 +55,13 @@ const ConfigSchema = z.object({
     issueBodyBytes: z.number().int().min(1024).max(1024 * 1024).default(DEFAULT_PAYLOAD_LIMITS.issueBodyBytes),
     diffBytes: z.number().int().min(4096).max(10 * 1024 * 1024).default(DEFAULT_PAYLOAD_LIMITS.diffBytes),
     promptBytes: z.number().int().min(8192).max(10 * 1024 * 1024).default(DEFAULT_PAYLOAD_LIMITS.promptBytes),
-    findingBytes: z.number().int().min(1024).max(256 * 1024).default(DEFAULT_PAYLOAD_LIMITS.findingBytes),
-    decisionBytes: z.number().int().min(1024).max(256 * 1024).default(DEFAULT_PAYLOAD_LIMITS.decisionBytes),
+    // Finding/decision acceptance is clamped to the durable per-string
+    // persistence ceiling: validated harness output must survive
+    // `StateStore` untruncated, so larger values are rejected here instead of
+    // being silently shortened on save. `resolvePayloadLimits` clamps
+    // programmatic overrides the same way.
+    findingBytes: z.number().int().min(1024).max(DURABLE_STRING_BYTES).default(DEFAULT_PAYLOAD_LIMITS.findingBytes),
+    decisionBytes: z.number().int().min(1024).max(DURABLE_STRING_BYTES).default(DEFAULT_PAYLOAD_LIMITS.decisionBytes),
     statusBytes: z.number().int().min(1024).max(256 * 1024).default(DEFAULT_PAYLOAD_LIMITS.statusBytes),
     publicHistoryBytes: z.number().int().min(512).max(64 * 1024).default(DEFAULT_PAYLOAD_LIMITS.publicHistoryBytes)
   }).default({ ...DEFAULT_PAYLOAD_LIMITS }),

@@ -3,9 +3,14 @@ import { dirname, resolve } from "node:path";
 import { InvalidRepositoryPathError, assertWorktreeRecordBounds, type WorktreeBinding } from "./paths.js";
 import { assertPublicHistoryClean } from "./public-history.js";
 import { assertRunning } from "./execution-scope.js";
-import { DEFAULT_PAYLOAD_LIMITS, boundPublicHistory } from "./payloads.js";
+import { DEFAULT_PAYLOAD_LIMITS, boundMetadataName, boundPublicHistory, boundText } from "./payloads.js";
 import type { ExecutionResult, ReviewFinding, WorkflowRequirements } from "./types.js";
 import type { VerificationResult } from "./verify.js";
+
+/** Maximum material follow-ups referenced in public history; the rest collapse into an omission count. */
+const MAX_PUBLIC_FOLLOW_UPS = 5;
+/** Maximum bytes per follow-up title in public history. */
+const FOLLOW_UP_TITLE_BYTES = 500;
 
 export interface FinalizationRecordInput {
   repositoryPath: string;
@@ -29,6 +34,8 @@ export interface FinalizationRecordInput {
   sourceBacklog?: string;
   sourceChangelog?: string;
   historyDate?: string;
+  /** Configured public-history budget; defaults to DEFAULT_PAYLOAD_LIMITS. */
+  publicHistoryBytes?: number;
 }
 
 export async function prepareFinalizationRecords(input: FinalizationRecordInput): Promise<{
@@ -57,7 +64,7 @@ export async function prepareFinalizationRecords(input: FinalizationRecordInput)
         return backlog.replace(pattern, "$1x$2");
       })();
 
-  const entry = buildChangelogEntry(input);
+  const entry = buildChangelogEntry(input, input.publicHistoryBytes);
   const issueUrl = `https://github.com/${input.repository}/issues/${input.issueNumber}`;
   const changelogResult = changelog.includes(issueUrl)
     ? changelog
@@ -74,6 +81,7 @@ export async function prepareFinalizationRecords(input: FinalizationRecordInput)
     execution: input.execution,
     verification: input.verification,
     findings: input.findings,
+    publicHistoryBytes: input.publicHistoryBytes,
     workflowRequirements: input.workflowRequirements ?? {
       normalImplementationFlow: true,
       ownerDecisionFirst: false,
@@ -140,20 +148,42 @@ async function replaceRecordsAtomically(records: Array<{ path: string; source: s
   }
 }
 
-function buildChangelogEntry(input: Omit<FinalizationRecordInput, "backlogPath" | "changelogPath" | "worktreeBinding">): string {
+/**
+ * Public-history builders reference evidence without duplicating it: only the
+ * delivery summary, check names, gate outcomes and bounded follow-up titles
+ * are published. Command output, finding evidence and owner answers stay in
+ * local state. Every component shares the configured budget, and the
+ * assembled record is capped as a whole with explicit omission markers.
+ */
+function boundFollowUpTitles(findings: ReviewFinding[]): { titles: string[]; omitted: number; truncated: boolean } {
+  const material = findings.filter((finding) => finding.severity === "FOLLOW_UP" && finding.material);
+  const kept = material.slice(0, MAX_PUBLIC_FOLLOW_UPS);
+  let truncated = false;
+  const titles = kept.map((finding) => {
+    const bounded = boundText(finding.title, FOLLOW_UP_TITLE_BYTES);
+    if (bounded.truncated) truncated = true;
+    return bounded.text;
+  });
+  return { titles, omitted: material.length - kept.length, truncated };
+}
+
+function buildChangelogEntry(
+  input: Omit<FinalizationRecordInput, "backlogPath" | "changelogPath" | "worktreeBinding" | "publicHistoryBytes">,
+  publicHistoryBytes: number = DEFAULT_PAYLOAD_LIMITS.publicHistoryBytes,
+): string {
   const issueUrl = `https://github.com/${input.repository}/issues/${input.issueNumber}`;
   const verified = input.verification.checks.filter((check) => check.passed).map((check) => `\`${check.command}\``).join(", ");
-  // Public history references evidence without duplicating it: keep only
-  // material follow-up titles (bounded) and a bounded delivery summary.
-  // Command output, finding evidence and owner answers stay in local state.
-  const followUps = input.findings.filter((finding) => finding.severity === "FOLLOW_UP" && finding.material).slice(0, 5);
-  const omittedFollowUps = input.findings.filter((finding) => finding.severity === "FOLLOW_UP" && finding.material).length - followUps.length;
-  const delivery = boundPublicHistory(input.execution.summary, DEFAULT_PAYLOAD_LIMITS.publicHistoryBytes);
-  const followUpText = followUps.length
-    ? ` Material follow-up outside scope: ${followUps.map((finding) => finding.title).join("; ")}.${omittedFollowUps > 0 ? ` (${omittedFollowUps} more follow-up(s) omitted; see local run state.)` : ""}${delivery.truncated ? " (delivery summary truncated; see local run state.)" : ""}`
+  const followUps = boundFollowUpTitles(input.findings);
+  const delivery = boundPublicHistory(input.execution.summary, publicHistoryBytes);
+  const title = boundMetadataName(input.issueTitle, 300);
+  const followUpText = followUps.titles.length
+    ? ` Material follow-up outside scope: ${followUps.titles.join("; ")}.${followUps.omitted > 0 ? ` (${followUps.omitted} more follow-up(s) omitted; see local run state.)` : ""}${followUps.truncated ? " (a follow-up title was truncated; see local run state.)" : ""}${delivery.truncated ? " (delivery summary truncated; see local run state.)" : ""}`
     : " No unresolved in-scope findings remain.";
   const reviewText = input.reviewsRequired ? `Required review gates passed after ${input.reviewCycle} remediation cycle${input.reviewCycle === 1 ? "" : "s"}.` : "No independent review was required by the issue workflow contract.";
-  return [`## ${input.historyDate ?? new Date().toISOString().slice(0, 10)} — ${input.issueTitle}`, "", `Implemented [#${input.issueNumber} — ${input.issueTitle}](${issueUrl}).`, "", `- **Delivered:** ${delivery.text}`, `- **Verified:** ${verified || "No configured final verification commands."}`, `- **Review/follow-up:** ${reviewText}${followUpText}`, ""].join("\n");
+  const entry = [`## ${input.historyDate ?? new Date().toISOString().slice(0, 10)} — ${title}`, "", `Implemented [#${input.issueNumber} — ${title}](${issueUrl}).`, "", `- **Delivered:** ${delivery.text}`, `- **Verified:** ${verified || "No configured final verification commands."}`, `- **Review/follow-up:** ${reviewText}${followUpText}`, ""].join("\n");
+  // Cap the assembled entry as a whole; components already share the budget,
+  // so this marker only fires on adversarial combinations.
+  return boundText(entry, publicHistoryBytes * 4).text;
 }
 
 export function buildPullRequestBody(input: {
@@ -162,16 +192,14 @@ export function buildPullRequestBody(input: {
   verification: VerificationResult;
   findings: ReviewFinding[];
   workflowRequirements: WorkflowRequirements;
+  publicHistoryBytes?: number;
 }): string {
+  const limit = input.publicHistoryBytes ?? DEFAULT_PAYLOAD_LIMITS.publicHistoryBytes;
   const checks = input.verification.checks
     .map((check) => `- ${check.passed ? "[x]" : "[ ]"} \`${check.command}\``)
     .join("\n");
-  // PR history references evidence without duplicating sensitive content:
-  // command output, finding evidence and owner answers stay in local state.
-  const materialFollowUps = input.findings.filter((finding) => finding.severity === "FOLLOW_UP" && finding.material);
-  const followUps = materialFollowUps.slice(0, 5);
-  const omitted = materialFollowUps.length - followUps.length;
-  const summary = boundPublicHistory(input.execution.summary, DEFAULT_PAYLOAD_LIMITS.publicHistoryBytes);
+  const followUps = boundFollowUpTitles(input.findings);
+  const summary = boundPublicHistory(input.execution.summary, limit);
   const gates = [
     `- Fresh independent review: ${input.workflowRequirements.freshIndependentReview ? "required/passed" : "not required"}`,
     `- Adversarial security review: ${input.workflowRequirements.adversarialSecurityReview ? "required/passed" : "not required"}`,
@@ -195,10 +223,12 @@ export function buildPullRequestBody(input: {
     "",
     "## Review",
     "No unresolved BLOCKER or DEFECT findings remain.",
-    followUps.length ? `\nMaterial follow-up outside this issue:\n${followUps.map((finding) => `- ${finding.title}`).join("\n")}${omitted > 0 ? `\n- (${omitted} more follow-up(s) omitted; see local run state.)` : ""}` : "",
+    followUps.titles.length ? `\nMaterial follow-up outside this issue:\n${followUps.titles.map((title) => `- ${title}`).join("\n")}${followUps.omitted > 0 ? `\n- (${followUps.omitted} more follow-up(s) omitted; see local run state.)` : ""}${followUps.truncated ? `\n- (a follow-up title was truncated; see local run state.)` : ""}` : "",
     ""
   ].join("\n");
 
   assertPublicHistoryClean([body]);
-  return body;
+  // Cap the assembled body as a whole so accepted-size components cannot
+  // combine into an unpublishable record; omission is marked explicitly.
+  return boundText(body, limit * 4).text;
 }
