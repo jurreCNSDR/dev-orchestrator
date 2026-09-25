@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 import { InvalidRepositoryPathError, assertWorktreeRecordBounds, type WorktreeBinding } from "./paths.js";
 import { assertPublicHistoryClean } from "./public-history.js";
 import { assertRunning } from "./execution-scope.js";
-import { DEFAULT_PAYLOAD_LIMITS, boundMetadataName, boundPublicHistory, boundText } from "./payloads.js";
+import { DEFAULT_PAYLOAD_LIMITS, boundMetadataName, boundPublicHistory, boundText, utf8Bytes } from "./payloads.js";
 import type { ExecutionResult, ReviewFinding, WorkflowRequirements } from "./types.js";
 import type { VerificationResult } from "./verify.js";
 
@@ -11,6 +11,18 @@ import type { VerificationResult } from "./verify.js";
 const MAX_PUBLIC_FOLLOW_UPS = 5;
 /** Maximum bytes per follow-up title in public history. */
 const FOLLOW_UP_TITLE_BYTES = 500;
+/**
+ * Conservative project ceiling for PR bodies (UTF-8 bytes).
+ * GitHub's Create-PR REST docs describe `body` as a string without a
+ * documented maximum, so this is explicitly a project safety ceiling rather
+ * than GitHub's documented limit. It applies independently of the configured
+ * `publicHistoryBytes` budget via `min(limit*4, GITHUB_PR_BODY_MAX_BYTES)`.
+ */
+export const GITHUB_PR_BODY_MAX_BYTES = 60_000;
+/** Maximum check names listed before collapsing into an omission count. */
+const MAX_PUBLIC_CHECKS = 20;
+/** Maximum display bytes per check command. */
+const CHECK_NAME_BYTES = 200;
 
 export interface FinalizationRecordInput {
   repositoryPath: string;
@@ -195,11 +207,8 @@ export function buildPullRequestBody(input: {
   publicHistoryBytes?: number;
 }): string {
   const limit = input.publicHistoryBytes ?? DEFAULT_PAYLOAD_LIMITS.publicHistoryBytes;
-  const checks = input.verification.checks
-    .map((check) => `- ${check.passed ? "[x]" : "[ ]"} \`${check.command}\``)
-    .join("\n");
-  const followUps = boundFollowUpTitles(input.findings);
-  const summary = boundPublicHistory(input.execution.summary, limit);
+  // Independent project ceiling regardless of configured summary budget.
+  const effectiveCap = Math.min(limit * 4, GITHUB_PR_BODY_MAX_BYTES);
   const gates = [
     `- Fresh independent review: ${input.workflowRequirements.freshIndependentReview ? "required/passed" : "not required"}`,
     `- Adversarial security review: ${input.workflowRequirements.adversarialSecurityReview ? "required/passed" : "not required"}`,
@@ -207,28 +216,101 @@ export function buildPullRequestBody(input: {
     `- Migration verification: ${input.workflowRequirements.migrationVerification}`,
     `- External-service verification: ${input.workflowRequirements.externalServiceVerification}`
   ].join("\n");
+  const issueRef = `Closes #${input.issueNumber}`;
+  const passed = input.verification.checks.filter((check) => check.passed).length;
+  const total = input.verification.checks.length;
+  const totals = total ? `${passed}/${total} checks passed` : "No configured validation commands";
+
+  // Reserve essentials first: issue ref, gate outcomes, validation totals,
+  // section headers and omission notices. Flex content (checks, follow-ups,
+  // summary) fits into the remainder so gates survive every configuration.
+  const essentialsProbe = [issueRef, "", "## Summary", "", "## Validation", totals, "", "## Workflow gates", gates, "", "## Review", "No unresolved BLOCKER or DEFECT findings remain.", ""].join("\n");
+  const essentialsSize = utf8Bytes(essentialsProbe) + 512;
+  let flexBudget = Math.max(0, effectiveCap - essentialsSize);
+
+  const checksText = fitCheckNames(input.verification.checks, flexBudget);
+  flexBudget = Math.max(0, flexBudget - utf8Bytes(checksText));
+  const followUpSection = fitFollowUpSection(input.findings, flexBudget);
+  flexBudget = Math.max(0, flexBudget - utf8Bytes(followUpSection.text));
+  const summaryBudget = Math.max(0, Math.min(limit, flexBudget));
+  const summary = boundPublicHistory(input.execution.summary, summaryBudget);
 
   const body = [
-    `Closes #${input.issueNumber}`,
+    issueRef,
     "",
     "## Summary",
     summary.text,
     summary.truncated ? "\n(delivery summary truncated; see local run state for complete evidence.)" : "",
     "",
     "## Validation",
-    checks || "- No configured validation commands",
+    totals,
+    checksText ? checksText : "",
     "",
     "## Workflow gates",
     gates,
     "",
     "## Review",
     "No unresolved BLOCKER or DEFECT findings remain.",
-    followUps.titles.length ? `\nMaterial follow-up outside this issue:\n${followUps.titles.map((title) => `- ${title}`).join("\n")}${followUps.omitted > 0 ? `\n- (${followUps.omitted} more follow-up(s) omitted; see local run state.)` : ""}${followUps.truncated ? `\n- (a follow-up title was truncated; see local run state.)` : ""}` : "",
+    followUpSection.text,
     ""
-  ].join("\n");
+  ].filter((part, index, parts) => !(part === "" && parts[index + 1] === "")).join("\n");
 
   assertPublicHistoryClean([body]);
-  // Cap the assembled body as a whole so accepted-size components cannot
-  // combine into an unpublishable record; omission is marked explicitly.
-  return boundText(body, limit * 4).text;
+  // Final safety net: budgeting above should already fit, but cap the
+  // assembled record as a whole with an explicit marker.
+  const capped = boundText(body, effectiveCap);
+  const finalBody = capped.truncated && !capped.text.includes("see local run state")
+    ? `${capped.text}\n(publication record truncated to the ${effectiveCap} byte project ceiling; see local run state for complete evidence.)`
+    : capped.text;
+  assertPublicHistoryClean([finalBody]);
+  return finalBody;
+}
+
+/**
+ * Fit check names into a byte budget, preserving pass/fail markers and an
+ * explicit omission count. Each command is bounded individually; when the
+ * budget is tiny the totals line (in essentials) still survives.
+ */
+function fitCheckNames(checks: VerificationResult["checks"], budget: number): string {
+  if (!checks.length) return "- No configured validation commands";
+  const bounded = checks.map((check) => `- ${check.passed ? "[x]" : "[ ]"} \`${boundMetadataName(check.command, CHECK_NAME_BYTES)}\``);
+  const omission = (omitted: number) => `- (and ${omitted} more check(s); see local run state.)`;
+  // Try most checks first, then fewer, always keeping the omission notice
+  // when any are hidden.
+  for (let shown = Math.min(bounded.length, MAX_PUBLIC_CHECKS); shown >= 0; shown--) {
+    const hidden = checks.length - shown;
+    const candidate = [...bounded.slice(0, shown), ...(hidden > 0 ? [omission(hidden)] : [])].join("\n");
+    if (utf8Bytes(candidate) <= budget || shown === 0) {
+      if (shown === 0 && utf8Bytes(candidate) > budget) {
+        return boundText(candidate, Math.max(0, budget)).text;
+      }
+      return candidate;
+    }
+  }
+  return `- (${checks.length} check(s) omitted to fit publication budget; see local run state.)`;
+}
+
+/** Fit follow-up titles into a byte budget with explicit omission metadata. */
+function fitFollowUpSection(findings: ReviewFinding[], budget: number): { text: string } {
+  const material = findings.filter((finding) => finding.severity === "FOLLOW_UP" && finding.material);
+  if (!material.length) return { text: "" };
+  const full = boundFollowUpTitles(findings);
+  const render = (count: number): string => {
+    const kept = full.titles.slice(0, count);
+    const omitted = material.length - kept.length;
+    const parts = kept.length ? `\nMaterial follow-up outside this issue:\n${kept.map((title) => `- ${title}`).join("\n")}` : "";
+    const omissionLine = omitted > 0 ? `\n- (${omitted} more follow-up(s) omitted; see local run state.)` : "";
+    const truncatedLine = full.truncated ? `\n- (a follow-up title was truncated; see local run state.)` : "";
+    return `${parts}${omissionLine}${truncatedLine}`;
+  };
+  for (let count = Math.min(full.titles.length, MAX_PUBLIC_FOLLOW_UPS); count >= 0; count--) {
+    const candidate = render(count);
+    if (utf8Bytes(candidate) <= budget || count === 0) {
+      if (count === 0 && utf8Bytes(candidate) > budget) {
+        return { text: boundText(candidate, Math.max(0, budget)).text };
+      }
+      return { text: candidate };
+    }
+  }
+  return { text: "" };
 }

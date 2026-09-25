@@ -577,15 +577,32 @@ blocker comment is capped independently (8 KiB) below the durable copy.
 Oversized issue contracts and diffs block with an actionable narrow-or-split
 handoff before any harness call or passing gate; oversized assembled prompts
 block for the same reason. Oversized harness decisions/findings are rejected
-before they can become accepted evidence. Rejected write-capable output
-(implementation/remediation) records the ambiguous-write condition when the
-tree changed, so resume enforces inspection and cleanup before another worker
-is invoked, and the attempt is charged against the remediation budget.
+before they can become accepted evidence. Malformed harness JSON becomes a
+parse rejection through the same handler; missing/unreadable output files are
+classified at the read boundary only and produce a plain BLOCKED handoff (an
+owner-accepted exception to ambiguous-write handling, not a SHA-gated
+recovery). Rejected write-capable output (implementation/remediation)
+persists a durable SHA boundary (`rejectedWrite { stage, headBefore,
+headAfter }`) when the tree changed, so resume requires both a clean tree
+and HEAD equal to the pre-call SHA before another worker is invoked; a clean
+tree alone never accepts a worker-created commit. An unknown pre-call SHA
+(`headBefore: null`) requires manual recovery. The SHA gate is enforced from
+the durable record, never from diagnostic wording, and is cleared atomically
+with the transition out of BLOCKED; publication states reject unresolved
+`rejectedWrite`. Legacy blockers without the record keep dirty-only recovery
+as an owner-accepted compatibility exception. Rejected remediation attempts
+retain double-charge accounting (scheduling plus rejection increments);
+`completePendingRemediation` enforces admission with a fresh-vs-resumed
+distinction so the first freshly scheduled attempt may run at the budget
+while resumed retries use `>=` exhaustion without invoking workers.
 Status output keeps only recent failures plus explicit omission counts within
-its byte ceiling. Changelog and PR bodies reference evidence (check names,
-gate outcomes, bounded summaries and capped follow-up titles) within the
-configured public-history budget, including an assembled-record cap, without
-duplicating command output, finding evidence or owner answers.
+its byte ceiling. Changelog bodies use the configured public-history budget
+with an assembled-record cap. PR bodies apply an independent conservative
+project ceiling of 60,000 UTF-8 bytes (`min(publicHistoryBytes*4, 60000)`,
+not GitHub's documented maximum) with essentials reserved first (issue
+reference, gate outcomes, validation totals, omission notices) and bounded
+check names, follow-up titles and delivery summary fitted into the remainder,
+without duplicating command output, finding evidence or owner answers.
 
 ---
 

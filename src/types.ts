@@ -232,6 +232,21 @@ export interface RunState {
   pendingDecisionComment?: { id: number; createdAt: string };
   pendingRemediationFindings?: ReviewFinding[];
   pendingRemediationSource?: "verification" | "review";
+  /**
+   * Durable SHA boundary for a rejected write-capable harness result.
+   * Persisted when implementation/remediation produced no trustworthy
+   * structured output but left the worktree changed (dirty files or a new
+   * commit). Resume must see both a clean tree and HEAD equal to headBefore
+   * before another worker is invoked; a clean tree alone never clears a
+   * worker-created commit. Cleared atomically with the transition out of
+   * BLOCKED. `headBefore: null` means the pre-call SHA is unknown and
+   * requires manual recovery.
+   */
+  rejectedWrite?: {
+    stage: "implementation" | "remediation";
+    headBefore: string | null;
+    headAfter: string | null;
+  };
   blockedReason?: string;
   lastGitHubFailure?: string;
   pullRequest?: { number: number; url: string };

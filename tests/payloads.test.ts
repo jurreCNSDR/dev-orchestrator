@@ -21,13 +21,16 @@ import {
   utf8Bytes,
 } from "../src/payloads.js";
 import {
+  HarnessOutputMissingError,
   HarnessOutputOverflowError,
+  HarnessOutputParseError,
+  parseHarnessOutput,
   readHarnessOutput,
   validateStageOutput,
 } from "../src/harness.js";
 import { loadConfig } from "../src/config.js";
 import { formatRunStatus } from "../src/status.js";
-import { buildPullRequestBody } from "../src/finalize.js";
+import { GITHUB_PR_BODY_MAX_BYTES, buildPullRequestBody } from "../src/finalize.js";
 import { planPrompt, reviewPrompt } from "../src/prompts.js";
 import { compileIssueExecutionPolicy } from "../src/workflow-requirements.js";
 import { WorkflowRunner } from "../src/runner.js";
@@ -423,11 +426,77 @@ describe("status and public history bounds", () => {
     expect(body).toContain("truncated; see local run state");
   });
 
+  it("enforces the independent 60k project ceiling with large overrides", () => {
+    const requirements = compileIssueExecutionPolicy("").requirements;
+    const longCommand = `check-0-${"c".repeat(16_000)}`;
+    const body = buildPullRequestBody({
+      issueNumber: 14,
+      execution: { status: "COMPLETED", summary: "small summary", validation: [], risks: [] },
+      verification: {
+        passed: true,
+        checks: Array.from({ length: 5 }, (_, index) => ({ command: `check-${index}-${"c".repeat(16_000)}`, passed: true, output: "ok" })),
+      },
+      findings: [],
+      workflowRequirements: requirements,
+      publicHistoryBytes: 32_768,
+    });
+    expect(utf8Bytes(body)).toBeLessThanOrEqual(GITHUB_PR_BODY_MAX_BYTES);
+    expect(utf8Bytes(body)).toBeLessThanOrEqual(32_768 * 4);
+    expect(body).toContain("Fresh independent review");
+    expect(body).toContain("Adversarial security review");
+    // Per-check display is bounded: the full 16k command never appears.
+    expect(body).not.toContain(longCommand.slice(0, 1000));
+    expect(body).toContain("5/5 checks passed");
+  });
+
+  it("preserves gates with 100 checks, max summary, and multibyte input", () => {
+    const requirements = compileIssueExecutionPolicy("").requirements;
+    for (const publicHistoryBytes of [512, 4096, 65_536]) {
+      const checks = Array.from({ length: 100 }, (_, index) => ({
+        command: `check-${index}-${"c".repeat(500)}-😀-multibyte`,
+        passed: index % 2 === 0,
+        output: "ok",
+      }));
+      const body = buildPullRequestBody({
+        issueNumber: 14,
+        execution: { status: "COMPLETED", summary: `${"s".repeat(15_000)}-😀-${makeSyntheticText(1000, "tail-")}`, validation: [], risks: [] },
+        verification: { passed: false, checks },
+        findings: [],
+        workflowRequirements: requirements,
+        publicHistoryBytes,
+      });
+      const effectiveCap = Math.min(publicHistoryBytes * 4, GITHUB_PR_BODY_MAX_BYTES);
+      expect(utf8Bytes(body)).toBeLessThanOrEqual(effectiveCap);
+      expect(body).toContain("Closes #14");
+      expect(body).toContain("Fresh independent review");
+      expect(body).toContain("Adversarial security review");
+      expect(body).toContain("checks passed");
+      expect(() => new TextDecoder("utf8", { fatal: true }).decode(Buffer.from(body))).not.toThrow();
+    }
+  });
+
   it("bounds raw status output with explicit markers", () => {
     const output = boundStatusOutput(makeSyntheticText(TEN_MB, "status-"), DEFAULT_PAYLOAD_LIMITS.statusBytes);
     expect(output.truncated).toBe(true);
     expect(output.text).toContain("payload truncated by dev-orchestrator");
     expect(utf8Bytes(output.text)).toBeLessThanOrEqual(DEFAULT_PAYLOAD_LIMITS.statusBytes);
+  });
+});
+
+describe("harness output parsing boundary", () => {
+  it("parses valid JSON and rejects malformed JSON through the production boundary", () => {
+    expect(parseHarnessOutput(`{"a":1}`, "plan")).toEqual({ a: 1 });
+    expect(() => parseHarnessOutput(`{not-json`, "remediate")).toThrow(HarnessOutputParseError);
+    expect(() => parseHarnessOutput(``, "review")).toThrow(HarnessOutputParseError);
+  });
+
+  it("classifies missing output at the read boundary", async () => {
+    const root = await mkdtemp(join(tmpdir(), "payload-missing-"));
+    payloadRoots.push(root);
+    await expect(readHarnessOutput(join(root, "does-not-exist.json"), "remediate")).rejects.toBeInstanceOf(HarnessOutputMissingError);
+    const dir = join(root, "dir");
+    await mkdir(dir, { recursive: true });
+    await expect(readHarnessOutput(dir, "plan")).rejects.toBeInstanceOf(HarnessOutputMissingError);
   });
 });
 
@@ -492,7 +561,10 @@ describe("workflow payload gates", () => {
   });
 
   it("holds rejected remediation writes for inspection instead of resuming over them", async () => {
-    const fixture = await createPayloadFixture({});
+    // Double-charge accounting: scheduling (0→1) plus rejection (1→2)
+    // exhausts budget 2, so this recovery fixture uses budget 4 to permit one
+    // punished retry after reset.
+    const fixture = await createPayloadFixture({ maxReviewCycles: 4 });
     const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
     const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateOversizedOnce: true });
     const github = new PayloadFakeGitHub(fixture.issue);
@@ -503,6 +575,8 @@ describe("workflow payload gates", () => {
     expect(blocked?.state).toBe("BLOCKED");
     expect(blocked?.blockedReason).toMatch(/uncommitted changes|ambiguous/i);
     expect(blocked?.pendingRemediationFindings).toHaveLength(1);
+    expect(blocked?.rejectedWrite).toBeDefined();
+    expect(blocked?.rejectedWrite?.headBefore).toBeTruthy();
     const remediateCalls = harness.calls.filter((call) => call === "remediate");
     expect(remediateCalls).toHaveLength(1);
 
@@ -519,7 +593,226 @@ describe("workflow payload gates", () => {
     await runner.resume();
     const state = await stateStore.load();
     expect(state?.state).toBe("READY_TO_MERGE");
+    expect(state?.rejectedWrite).toBeUndefined();
     expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(2);
+    expect(github.createdPullRequests).toHaveLength(1);
+  });
+
+  it("holds a worker-created commit for reset instead of resuming over it", async () => {
+    const fixture = await createPayloadFixture({ maxReviewCycles: 4 });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateCommitOnce: true });
+    const github = new PayloadFakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.rejectedWrite).toBeDefined();
+    const headBefore = blocked?.rejectedWrite?.headBefore;
+    const headAfter = blocked?.rejectedWrite?.headAfter;
+    expect(headBefore).toBeTruthy();
+    expect(headAfter).toBeTruthy();
+    expect(headAfter).not.toBe(headBefore);
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(1);
+
+    // Clean tree at the untrusted commit must not clear the blocker or run
+    // another worker.
+    await runner.resume();
+    const stillBlocked = await stateStore.load();
+    expect(stillBlocked?.state).toBe("BLOCKED");
+    expect(stillBlocked?.rejectedWrite?.headBefore).toBe(headBefore);
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(1);
+
+    // Reset to the pre-call SHA plus a clean tree permits the retained retry.
+    const worktree = stillBlocked!.worktreePath!;
+    await execa("git", ["reset", "--hard", headBefore!], { cwd: worktree });
+    await runner.resume();
+    const done = await stateStore.load();
+    expect(done?.state).toBe("READY_TO_MERGE");
+    expect(done?.rejectedWrite).toBeUndefined();
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(2);
+    expect(github.createdPullRequests).toHaveLength(1);
+  });
+
+  it("keeps budget exhaustion even after worktree reset", async () => {
+    // Budget 2 is exhausted by scheduling (0→1) plus rejection (1→2);
+    // resetting must not override exhaustion.
+    const fixture = await createPayloadFixture({ maxReviewCycles: 2 });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateOversizedOnce: true });
+    const github = new PayloadFakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    const worktree = (await stateStore.load())!.worktreePath!;
+    await rm(join(worktree, "remediation-evil.txt"), { force: true });
+    await runner.resume();
+    const exhausted = await stateStore.load();
+    expect(exhausted?.state).toBe("BLOCKED");
+    expect(exhausted?.blockedReason).toMatch(/budget was exhausted/i);
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(1);
+  });
+
+  it("routes malformed remediation JSON through rejected-write recovery", async () => {
+    const fixture = await createPayloadFixture({ maxReviewCycles: 4 });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateParseErrorOnce: true });
+    const github = new PayloadFakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.rejectedWrite).toBeDefined();
+    expect(blocked?.pendingRemediationFindings).toHaveLength(1);
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(1);
+
+    await runner.resume();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(1);
+
+    const worktree = (await stateStore.load())!.worktreePath!;
+    await rm(join(worktree, "remediation-evil.txt"), { force: true });
+    await runner.resume();
+    expect((await stateStore.load())?.state).toBe("READY_TO_MERGE");
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(2);
+  });
+
+  it("routes missing remediation output to a plain blocker without SHA recovery", async () => {
+    const fixture = await createPayloadFixture({ maxReviewCycles: 4 });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateMissingOnce: true });
+    const github = new PayloadFakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.blockedReason).toMatch(/missing or unreadable/i);
+    expect(blocked?.rejectedWrite).toBeUndefined();
+    expect(blocked?.pendingRemediationFindings).toHaveLength(1);
+  });
+
+  it("rejects malformed plan output without accepting a plan", async () => {
+    const fixture = await createPayloadFixture({});
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ planParseErrorOnce: true });
+    const github = new PayloadFakeGitHub(fixture.issue);
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore }).runNext();
+    const state = await stateStore.load();
+    expect(state?.state).toBe("BLOCKED");
+    expect(state?.blockedReason).toMatch(/rejected|not valid JSON/i);
+    expect(state?.plan).toBeUndefined();
+    expect(github.createdPullRequests).toHaveLength(0);
+  });
+
+  it("permits the first freshly scheduled remediation at the budget", async () => {
+    for (const source of ["review", "verification"] as const) {
+      const fixture = await createPayloadFixture(
+        source === "review" ? { maxReviewCycles: 1 } : { maxVerificationRemediations: 1 },
+      );
+      const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+      const harness = new PayloadFakeHarness(
+        source === "review" ? { reviewDefectFirst: true } : {},
+      );
+      const github = new PayloadFakeGitHub(fixture.issue);
+      // Verification source needs a verification failure to schedule; force it
+      // via a failing validation command instead of review defects.
+      if (source === "verification") {
+        fixture.config.validation = ["node -e \"process.exit(1)\""];
+      }
+      const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+      await runner.runNext();
+      const state = await stateStore.load();
+      // First attempt ran (or was admitted) rather than being rejected by a
+      // premature >= check.
+      expect(harness.calls).toContain(source === "review" ? "remediate" : "implement");
+      expect(state).toBeDefined();
+    }
+  });
+
+  it("blocks exhausted resumed remediation without invoking a worker", async () => {
+    const fixture = await createPayloadFixture({ maxReviewCycles: 1 });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, alwaysOversizedRemediate: true });
+    const github = new PayloadFakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    const firstCalls = harness.calls.filter((call) => call === "remediate").length;
+    expect(firstCalls).toBe(1);
+
+    const worktree = (await stateStore.load())!.worktreePath!;
+    // Clean all partial writes; budget is exhausted so no retry may run.
+    await execa("git", ["clean", "-fd"], { cwd: worktree }).catch(() => undefined);
+    const { readdir } = await import("node:fs/promises");
+    for (const entry of await readdir(worktree).catch(() => [] as string[])) {
+      if (entry.startsWith("remediation-evil")) await rm(join(worktree, entry), { force: true });
+    }
+    await runner.resume();
+    await runner.resume();
+    expect(harness.calls.filter((call) => call === "remediate").length).toBe(firstCalls);
+    expect((await stateStore.load())?.blockedReason).toMatch(/budget was exhausted|Rejected .* write not yet recovered|pre-call HEAD/i);
+  });
+
+  it("requires manual recovery when the pre-call SHA is unknown", async () => {
+    const fixture = await createPayloadFixture({ maxReviewCycles: 4 });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateOversizedOnce: true });
+    const github = new PayloadFakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.rejectedWrite?.headBefore).toBeTruthy();
+    // Simulate an unknown pre-call SHA (e.g. fresh tree with no HEAD probe).
+    await stateStore.save({ ...blocked!, rejectedWrite: { stage: "remediation", headBefore: null, headAfter: blocked!.rejectedWrite!.headAfter } });
+    const worktree = blocked!.worktreePath!;
+    await rm(join(worktree, "remediation-evil.txt"), { force: true });
+    await runner.resume();
+    const stillBlocked = await stateStore.load();
+    expect(stillBlocked?.state).toBe("BLOCKED");
+    expect(stillBlocked?.blockedReason).toMatch(/pre-call HEAD is unknown|manual recovery|fresh run/i);
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(1);
+  });
+
+  it("charges an interrupted scheduling reservation against the budget", async () => {
+    const fixture = await createPayloadFixture({ maxReviewCycles: 1 });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateCrashOnce: true });
+    const github = new PayloadFakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await expect(runner.runNext()).rejects.toThrow(/simulated harness crash/);
+    const interrupted = await stateStore.load();
+    // Scheduling reserved the attempt (0→1) before the crash.
+    expect(interrupted?.pendingRemediationFindings).toHaveLength(1);
+    expect(interrupted?.reviewCycle).toBe(1);
+    // Resume is a resumed retry, not a fresh reservation: budget exhausted.
+    await runner.resume();
+    const exhausted = await stateStore.load();
+    expect(exhausted?.state).toBe("BLOCKED");
+    expect(exhausted?.blockedReason).toMatch(/budget was exhausted/i);
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(1);
+  });
+
+  it("allows owner-decision continuation within the admitted attempt", async () => {
+    const fixture = await createPayloadFixture({ maxReviewCycles: 1 });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateNeedsOwnerOnce: true });
+    const github = new PayloadDecisionGitHub(fixture.issue, "Yes, proceed");
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext({ watch: true, pollSeconds: 0 });
+    const done = await stateStore.load();
+    // First remediate NEEDS_OWNER, decision answered, second remediate ran
+    // within the same admitted attempt even though counter equals max.
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(2);
+    expect(done?.state).toBe("READY_TO_MERGE");
     expect(github.createdPullRequests).toHaveLength(1);
   });
 });
@@ -542,14 +835,25 @@ class PayloadFakeGitHub implements GitHubPort {
   }
 }
 
+class PayloadDecisionGitHub extends PayloadFakeGitHub {
+  constructor(issue: GitHubIssue, private readonly answer: string) { super(issue); }
+  override async latestDecision(): Promise<string | null> { return this.answer; }
+}
+
 class PayloadFakeHarness {
   readonly calls: string[] = [];
   private reviewCalls = 0;
   private remediateCalls = 0;
-  constructor(private readonly options: { largeImplementation?: boolean; oversizedReview?: boolean; reviewDefectFirst?: boolean; remediateOversizedOnce?: boolean } = {}) {}
+  private planCalls = 0;
+  constructor(private readonly options: { largeImplementation?: boolean; oversizedReview?: boolean; reviewDefectFirst?: boolean; remediateOversizedOnce?: boolean; remediateParseErrorOnce?: boolean; remediateMissingOnce?: boolean; remediateCommitOnce?: boolean; remediateNeedsOwnerOnce?: boolean; planParseErrorOnce?: boolean; alwaysOversizedRemediate?: boolean; remediateCrashOnce?: boolean } = {}) {}
   async refine(): Promise<never> { throw new Error("not used"); }
   async plan(): Promise<PlanResult> {
     this.calls.push("plan");
+    this.planCalls += 1;
+    if (this.options.planParseErrorOnce && this.planCalls === 1) {
+      const { HarnessOutputParseError } = await import("../src/harness.js");
+      throw new HarnessOutputParseError("plan", "Harness plan output is not valid JSON (test fixture). No result was accepted.");
+    }
     return { status: "READY", plan: ["small plan"], affectedAreas: ["fixture"], risks: [], verificationPlan: [] };
   }
   async implement(cwd: string): Promise<ExecutionResult> {
@@ -578,6 +882,34 @@ class PayloadFakeHarness {
   async remediate(cwd: string): Promise<ExecutionResult> {
     this.calls.push("remediate");
     this.remediateCalls += 1;
+    if (this.options.remediateCrashOnce && this.remediateCalls === 1) {
+      await writeFile(join(cwd, "remediation-partial.txt"), "partial before crash\n", "utf8");
+      throw new Error("simulated harness crash after scheduling reservation");
+    }
+    if (this.options.remediateParseErrorOnce && this.remediateCalls === 1) {
+      await writeFile(join(cwd, "remediation-evil.txt"), "untrusted partial write\n", "utf8");
+      const { HarnessOutputParseError } = await import("../src/harness.js");
+      throw new HarnessOutputParseError("remediate", "Harness remediate output is not valid JSON (test fixture). No result was accepted.");
+    }
+    if (this.options.remediateMissingOnce && this.remediateCalls === 1) {
+      await writeFile(join(cwd, "remediation-evil.txt"), "untrusted partial write\n", "utf8");
+      const { HarnessOutputMissingError } = await import("../src/harness.js");
+      throw new HarnessOutputMissingError("remediate", "Harness remediate output file is missing or unreadable (test fixture). No result was accepted.");
+    }
+    if (this.options.remediateCommitOnce && this.remediateCalls === 1) {
+      await writeFile(join(cwd, "remediation-evil.txt"), "untrusted committed write\n", "utf8");
+      await execa("git", ["add", "-A"], { cwd });
+      await execa("git", ["-c", "user.email=payload@example.test", "-c", "user.name=Payload Test", "commit", "-m", "untrusted worker commit"], { cwd });
+      return { status: "COMPLETED", summary: makeSyntheticText(20_000, "oversized-summary-"), validation: [], risks: [] };
+    }
+    if (this.options.remediateNeedsOwnerOnce && this.remediateCalls === 1) {
+      await writeFile(join(cwd, "remediation.txt"), "remediated\n", "utf8");
+      return { status: "NEEDS_OWNER", summary: "Needs owner.", validation: [], risks: [], decision: { category: "scope", question: "Proceed?", recommendation: "Yes", durability: "issue-only" } };
+    }
+    if (this.options.alwaysOversizedRemediate) {
+      await writeFile(join(cwd, `remediation-evil-${this.remediateCalls}.txt`), "untrusted partial write\n", "utf8");
+      return { status: "COMPLETED", summary: makeSyntheticText(20_000, "oversized-summary-"), validation: [], risks: [] };
+    }
     if (this.options.remediateOversizedOnce && this.remediateCalls === 1) {
       await writeFile(join(cwd, "remediation-evil.txt"), "untrusted partial write\n", "utf8");
       return { status: "COMPLETED", summary: makeSyntheticText(20_000, "oversized-summary-"), validation: [], risks: [] };
@@ -591,7 +923,7 @@ class PayloadFakeHarness {
   }
 }
 
-async function createPayloadFixture(options: { issueBody?: string }): Promise<{ root: string; config: OrchestratorConfig; issue: GitHubIssue }> {
+async function createPayloadFixture(options: { issueBody?: string; maxReviewCycles?: number; maxVerificationRemediations?: number }): Promise<{ root: string; config: OrchestratorConfig; issue: GitHubIssue }> {
   const root = await mkdtemp(join(tmpdir(), "payload-gate-"));
   payloadRoots.push(root);
   const repositoryPath = join(root, "repo");
@@ -619,8 +951,8 @@ async function createPayloadFixture(options: { issueBody?: string }): Promise<{ 
       backlogPath: "docs/BACKLOG.md",
       changelogPath: "docs/CHANGELOG.md",
       baseBranch: "main",
-      maxReviewCycles: 2,
-      maxVerificationRemediations: 1,
+      maxReviewCycles: options.maxReviewCycles ?? 2,
+      maxVerificationRemediations: options.maxVerificationRemediations ?? 1,
       validation: ["node -e \"process.exit(0)\""],
       preflight: { requiredEnv: [], commands: ["node --version"] },
       modelPolicy: {},

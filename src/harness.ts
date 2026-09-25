@@ -140,6 +140,40 @@ export class HarnessOutputOverflowError extends Error {
   }
 }
 
+/**
+ * Thrown when harness output is not valid JSON.
+ * The runner converts this into the structured-output rejection path (with
+ * ambiguous-write recovery for write-capable stages) instead of letting a
+ * SyntaxError escape and leave a FIXING checkpoint with pending findings.
+ */
+export class HarnessOutputParseError extends Error {
+  constructor(
+    public readonly stage: string,
+    message = `Harness ${stage} output is not valid JSON. No result was accepted and no gate was passed.`,
+  ) {
+    super(message);
+    this.name = "HarnessOutputParseError";
+  }
+}
+
+/**
+ * Thrown when a harness output file is missing or unreadable.
+ * Classified at the output-file read boundary only: it never wraps
+ * arbitrary ENOENT/permission failures from the harness executable, working
+ * directory, or other resources. The runner converts this into a plain
+ * BLOCKED handoff (an owner-accepted exception to ambiguous-write handling)
+ * instead of guessing about partial writes.
+ */
+export class HarnessOutputMissingError extends Error {
+  constructor(
+    public readonly stage: string,
+    message = `Harness ${stage} output file is missing or unreadable. No result was accepted and no gate was passed.`,
+  ) {
+    super(message);
+    this.name = "HarnessOutputMissingError";
+  }
+}
+
 /** Bounded read of a harness output file; overflow throws before parsing. */
 export async function readHarnessOutput(outputPath: string, stage: string): Promise<string> {
   try {
@@ -149,7 +183,23 @@ export async function readHarnessOutput(outputPath: string, stage: string): Prom
     if (error instanceof Error && /exceeds .* bytes/.test(error.message)) {
       throw new HarnessOutputOverflowError(stage, HARNESS_OUTPUT_MAX_BYTES);
     }
-    throw error;
+    if (error instanceof HarnessOutputOverflowError) throw error;
+    throw new HarnessOutputMissingError(
+      stage,
+      `Harness ${stage} output file is missing or unreadable (${error instanceof Error ? error.message : String(error)}). No result was accepted and no gate was passed.`,
+    );
+  }
+}
+
+/** Parse a bounded harness output string; malformed JSON becomes a rejection. */
+export function parseHarnessOutput(raw: string, stage: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    throw new HarnessOutputParseError(
+      stage,
+      `Harness ${stage} output is not valid JSON (${error instanceof Error ? error.message : String(error)}). No result was accepted and no gate was passed.`,
+    );
   }
 }
 
@@ -236,8 +286,10 @@ export class CodexCliHarness implements CodingHarness {
       assertRunning();
       // Bounded read before parsing: an excessive worker result becomes an
       // actionable overflow failure instead of unbounded memory use.
+      // Malformed JSON becomes a parse rejection so write-capable stages
+      // enter ambiguous-write recovery instead of escaping as SyntaxError.
       const raw = await readHarnessOutput(outputPath, stage);
-      return schema.parse(JSON.parse(raw));
+      return schema.parse(parseHarnessOutput(raw, stage));
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

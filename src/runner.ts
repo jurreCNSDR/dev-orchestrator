@@ -50,7 +50,7 @@ import {
   resolvePayloadLimits,
   type PayloadLimits,
 } from "./payloads.js";
-import { HarnessOutputOverflowError } from "./harness.js";
+import { HarnessOutputMissingError, HarnessOutputOverflowError, HarnessOutputParseError } from "./harness.js";
 import { ZodError } from "zod";
 import type {
   ModelRole,
@@ -269,7 +269,40 @@ export class WorkflowRunner {
     }
 
     if (state.state === "BLOCKED") {
-      if (isAmbiguousWriteBlocker(state)) {
+      // Durable SHA boundary is the safety gate, never diagnostic wording:
+      // whenever a rejected-write record exists, recovery requires both a
+      // clean tree and HEAD equal to the pre-call SHA. A clean tree alone
+      // never clears a worker-created commit. Legacy blockers without the
+      // record keep the dirty-only check as an owner-accepted compat exception.
+      if (state.rejectedWrite) {
+        const record = state.rejectedWrite;
+        if (!state.worktreePath || !(await pathExists(state.worktreePath))) {
+          await this.block(state, issue, `${state.blockedReason}\nThe ambiguous implementation worktree is unavailable; owner inspection or cleanup is required before retrying.`);
+          return;
+        }
+        const recovered = await this.requireWorktree(state, issue);
+        if (!recovered) return;
+        const pin = worktreePin(recovered);
+        if (record.headBefore === null) {
+          await this.block(
+            state,
+            issue,
+            `${state.blockedReason}\nThe ${record.stage} process produced no trustworthy result and the pre-call HEAD is unknown (headAfter ${record.headAfter ?? "unknown"}). The runner cannot prove restoration to an unknown SHA. Preserve or archive the worktree, inspect git status/diff/log, then start a fresh run.`,
+          );
+          return;
+        }
+        const currentHead = await this.git.headSha(pin);
+        const clean = await this.git.isRepositoryClean(pin);
+        if (currentHead !== record.headBefore || !clean) {
+          const detail = !clean && currentHead !== record.headBefore
+            ? `worktree is dirty and HEAD moved from ${record.headBefore} to ${currentHead}`
+            : !clean
+              ? `worktree is still dirty at ${currentHead}`
+              : `HEAD is ${currentHead}, expected pre-call ${record.headBefore}; a clean tree alone does not accept a worker-created commit`;
+          await this.block(state, issue, `${state.blockedReason}\nRejected ${record.stage} write not yet recovered (${detail}). Reset the worktree to ${record.headBefore} (e.g. git reset --hard ${record.headBefore}) and clean untracked partial writes, then run resume. Cleaning alone discards uncommitted progress but never accepts a commit.`);
+          return;
+        }
+      } else if (isAmbiguousWriteBlocker(state)) {
         if (!state.worktreePath || !(await pathExists(state.worktreePath))) {
           await this.block(state, issue, `${state.blockedReason}\nThe ambiguous implementation worktree is unavailable; owner inspection or cleanup is required before retrying.`);
           return;
@@ -288,8 +321,15 @@ export class WorkflowRunner {
         await this.block(state, issue, `Pre-flight still fails:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
         return;
       }
-      state = { ...state, state: state.plan ? "IMPLEMENTING" : "PLANNING", blockedReason: undefined, updatedAt: new Date().toISOString() };
+      // Clear the SHA boundary atomically with the successful transition out
+      // of BLOCKED; a new rejection will persist a fresh record.
+      state = { ...state, state: state.plan ? "IMPLEMENTING" : "PLANNING", blockedReason: undefined, rejectedWrite: undefined, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
+    } else if (state.rejectedWrite) {
+      // A rejected-write record must never survive outside BLOCKED: fail
+      // closed rather than running write-capable work over untrusted writes.
+      await this.block(state, issue, `Unresolved rejected ${state.rejectedWrite.stage} write (pre-call HEAD ${state.rejectedWrite.headBefore ?? "unknown"}, observed ${state.rejectedWrite.headAfter ?? "unknown"}). Recover via resume with the worktree reset to the pre-call SHA before further execution.`);
+      return;
     }
 
     if (state.state === "WAITING_FOR_OWNER") {
@@ -328,9 +368,15 @@ export class WorkflowRunner {
         this.profile("plan", state)
       );
     } catch (error) {
-      if (!isHarnessOutputFailure(error)) throw error;
-      await this.block(state, issue, `Harness plan output was rejected (${errorMessage(error)}). No plan was accepted.`);
-      return;
+      if (isHarnessOutputFailure(error)) {
+        await this.block(state, issue, `Harness plan output was rejected (${errorMessage(error)}). No plan was accepted.`);
+        return;
+      }
+      if (isHarnessOutputMissing(error)) {
+        await this.block(state, issue, `Harness plan output file is missing or unreadable (${errorMessage(error)}). No plan was accepted.`);
+        return;
+      }
+      throw error;
     }
     const oversized = harnessPayloadBlockReason(plan, this.payloadLimits());
     if (oversized) {
@@ -499,13 +545,19 @@ export class WorkflowRunner {
           this.profile("implement", state)
         );
       } catch (error) {
-        if (!isHarnessOutputFailure(error)) throw error;
-        await this.blockOnRejectedWrite(state, issue, {
-          stage: "implementation",
-          reason: `Harness implementation output was rejected (${errorMessage(error)}). No execution result was accepted.`,
-          headBefore: implementHeadBefore,
-        });
-        return null;
+        if (isHarnessOutputFailure(error)) {
+          await this.blockOnRejectedWrite(state, issue, {
+            stage: "implementation",
+            reason: `Harness implementation output was rejected (${errorMessage(error)}). No execution result was accepted.`,
+            headBefore: implementHeadBefore,
+          });
+          return null;
+        }
+        if (isHarnessOutputMissing(error)) {
+          await this.block(state, issue, `Harness implementation output file is missing or unreadable (${errorMessage(error)}). No execution result was accepted.`);
+          return null;
+        }
+        throw error;
       }
       const executionOversized = harnessPayloadBlockReason(execution, this.payloadLimits());
       if (executionOversized) {
@@ -549,7 +601,7 @@ export class WorkflowRunner {
         updatedAt: new Date().toISOString()
       };
       await this.stateStore.save(state);
-      const remediated = await this.completePendingRemediation(state, issue, options);
+      const remediated = await this.completePendingRemediation(state, issue, options, { freshlyScheduled: true });
       if (!remediated) return null;
       state = remediated;
       verification = state.verification!;
@@ -576,10 +628,32 @@ export class WorkflowRunner {
   private async completePendingRemediation(
     state: RunState,
     issue: GitHubIssue,
-    options: RunnerOptions
+    options: RunnerOptions,
+    admission: { freshlyScheduled: boolean } = { freshlyScheduled: false },
   ): Promise<RunState | null> {
     const findings = state.pendingRemediationFindings;
     if (!findings?.length) return state;
+    // Attempt admission: scheduling sites reserve one charged attempt and
+    // call with freshlyScheduled=true, which may run when its counter equals
+    // the maximum (0→1 with max 1 is the first budgeted attempt). Resumed
+    // retries (continueWorkflow/resume) use >= exhaustion so repeated
+    // rejected resumes cannot incur unlimited worker cost. Both existing
+    // scheduling and rejection increments are retained (double-charge is
+    // conservative); this gate only enforces the bound.
+    const source = state.pendingRemediationSource;
+    if (source === "review") {
+      const max = this.config.maxReviewCycles ?? 2;
+      if (admission.freshlyScheduled ? state.reviewCycle > max : state.reviewCycle >= max) {
+        await this.block(state, issue, `Required review still has ${findings.length} actionable finding(s) after the review remediation budget was exhausted.`);
+        return null;
+      }
+    } else if (source === "verification") {
+      const max = this.config.maxVerificationRemediations ?? 1;
+      if (admission.freshlyScheduled ? state.verificationRemediationCycle > max : state.verificationRemediationCycle >= max) {
+        await this.block(state, issue, `Required verification still has ${findings.length} actionable finding(s) after the verification remediation budget was exhausted.`);
+        return null;
+      }
+    }
     const cwd = state.worktreePath!;
     // Prove worktree identity before the harness window so a rejected result
     // can be compared against the pre-call tree (see blockOnRejectedWrite).
@@ -609,13 +683,19 @@ export class WorkflowRunner {
         this.profile("remediate", state)
       );
     } catch (error) {
-      if (!isHarnessOutputFailure(error)) throw error;
-      await this.blockOnRejectedWrite(state, issue, {
-        stage: "remediation",
-        reason: `Harness remediation output was rejected (${errorMessage(error)}). No remediation result was accepted.`,
-        headBefore: remediateHeadBefore,
-      });
-      return null;
+      if (isHarnessOutputFailure(error)) {
+        await this.blockOnRejectedWrite(state, issue, {
+          stage: "remediation",
+          reason: `Harness remediation output was rejected (${errorMessage(error)}). No remediation result was accepted.`,
+          headBefore: remediateHeadBefore,
+        });
+        return null;
+      }
+      if (isHarnessOutputMissing(error)) {
+        await this.block(state, issue, `Harness remediation output file is missing or unreadable (${errorMessage(error)}). No remediation result was accepted.`);
+        return null;
+      }
+      throw error;
     }
     const remediationOversized = harnessPayloadBlockReason(result, this.payloadLimits());
     if (remediationOversized) {
@@ -634,7 +714,10 @@ export class WorkflowRunner {
     if (result.status === "NEEDS_OWNER") {
       const gated = await this.requestOwnerDecision(state, issue, result.decision!, options);
       if (!gated) return null;
-      return this.completePendingRemediation(gated, issue, options);
+      // Owner-decision continuation belongs to the already-admitted attempt;
+      // propagate the admission flag so a budgeted NEEDS_OWNER flow is not
+      // rejected as an exhausted retry.
+      return this.completePendingRemediation(gated, issue, options, admission);
     }
 
     state = await this.stateStore.transition(state, "VERIFYING");
@@ -710,13 +793,23 @@ export class WorkflowRunner {
             this.profile(modelRoleForVerification(kind), state)
           );
         } catch (error) {
-          if (!isHarnessOutputFailure(error)) throw error;
-          if (!(await this.git.isRepositoryClean(pin))) {
-            await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
+          if (isHarnessOutputFailure(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} verification output was rejected (${errorMessage(error)}). No verification result was accepted.`);
             return null;
           }
-          await this.block(state, issue, `Harness ${kind} verification output was rejected (${errorMessage(error)}). No verification result was accepted.`);
-          return null;
+          if (isHarnessOutputMissing(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} verification output file is missing or unreadable (${errorMessage(error)}). No verification result was accepted.`);
+            return null;
+          }
+          throw error;
         }
         // A dirty tree after verification is a scope violation regardless of
         // output size, so the cleanliness proof precedes payload acceptance.
@@ -768,7 +861,7 @@ export class WorkflowRunner {
         updatedAt: new Date().toISOString()
       };
       await this.stateStore.save(state);
-      const remediated = await this.completePendingRemediation(state, issue, options);
+      const remediated = await this.completePendingRemediation(state, issue, options, { freshlyScheduled: true });
       if (!remediated) return null;
       state = remediated;
     }
@@ -839,13 +932,23 @@ export class WorkflowRunner {
             this.profile(kind === "security" ? "security-review" : "independent-review", state)
           );
         } catch (error) {
-          if (!isHarnessOutputFailure(error)) throw error;
-          if (!(await this.git.isRepositoryClean(pin))) {
-            await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
+          if (isHarnessOutputFailure(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} review output was rejected (${errorMessage(error)}). No review verdict was accepted.`);
             return null;
           }
-          await this.block(state, issue, `Harness ${kind} review output was rejected (${errorMessage(error)}). No review verdict was accepted.`);
-          return null;
+          if (isHarnessOutputMissing(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} review output file is missing or unreadable (${errorMessage(error)}). No review verdict was accepted.`);
+            return null;
+          }
+          throw error;
         }
         // A dirty tree after review is an independence violation regardless
         // of output size, so the cleanliness proof precedes payload acceptance.
@@ -889,7 +992,7 @@ export class WorkflowRunner {
         updatedAt: new Date().toISOString()
       };
       await this.stateStore.save(state);
-      const remediated = await this.completePendingRemediation(state, issue, options);
+      const remediated = await this.completePendingRemediation(state, issue, options, { freshlyScheduled: true });
       if (!remediated) return null;
       state = remediated;
 
@@ -1186,10 +1289,11 @@ export class WorkflowRunner {
    * malformed/overflowing structured result) without guessing about the
    * worktree it may have modified. Identity is re-proved after the harness
    * window; when the tree changed (dirty files or a new commit), the blocker
-   * carries the ambiguous-write condition so resume enforces inspection and
-   * cleanup before another worker is invoked. The rejected attempt is charged
-   * against the remediation budget so repeated resumes cannot retry rejected
-   * remediation without limit.
+   * persists a durable SHA boundary so resume enforces reset to the pre-call
+   * HEAD (a clean tree alone never accepts a worker-created commit). The
+   * rejected attempt is charged against the remediation budget so repeated
+   * resumes cannot retry rejected remediation without limit. Diagnostics never
+   * control the safety gate: resume enforces `state.rejectedWrite` directly.
    */
   private async blockOnRejectedWrite(
     state: RunState,
@@ -1209,16 +1313,21 @@ export class WorkflowRunner {
       next = { ...next, verificationRemediationCycle: next.verificationRemediationCycle + 1 };
     }
     if (changed) {
+      next = {
+        ...next,
+        rejectedWrite: { stage: input.stage, headBefore: input.headBefore, headAfter },
+      };
       await this.block(
         next,
         issue,
         `The ${input.stage} process left uncommitted changes or a new commit but produced no trustworthy structured result. Refusing to guess whether the partial write is safe to resume. ` +
           `Rejection: ${input.reason} ` +
           `Retained ${(next.pendingRemediationFindings?.length ?? 0)} pending finding(s) for inspection. ` +
-          `Inspect the worktree (git status/diff), keep or discard the partial writes explicitly (commit or clean), then run resume. Cleaning also discards uncommitted implementation progress.`
+          `Inspect the worktree (git status/diff), reset to the pre-call HEAD ${input.headBefore ?? "unknown"} and clean untracked partial writes explicitly, then run resume. A clean tree alone does not accept a worker-created commit; cleaning also discards uncommitted implementation progress.`
       );
       return null;
     }
+    next = { ...next, rejectedWrite: undefined };
     await this.block(next, issue, input.reason);
     return null;
   }
@@ -1388,7 +1497,18 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Harness output failures: bounded-read overflow or structured-validation failure. */
-function isHarnessOutputFailure(error: unknown): error is HarnessOutputOverflowError | ZodError {
-  return error instanceof HarnessOutputOverflowError || error instanceof ZodError;
+/** Harness output failures: overflow, malformed JSON, or structured-validation failure. */
+function isHarnessOutputFailure(error: unknown): error is HarnessOutputOverflowError | HarnessOutputParseError | ZodError {
+  return error instanceof HarnessOutputOverflowError || error instanceof HarnessOutputParseError || error instanceof ZodError;
+}
+
+/**
+ * Missing/unreadable harness output files, classified at the read boundary
+ * only. Plain BLOCKED recovery (owner-accepted exception to ambiguous-write
+ * handling): the runner must not infer partial writes from a missing result,
+ * nor catch arbitrary ENOENT/permission failures from the harness executable
+ * or working directory.
+ */
+function isHarnessOutputMissing(error: unknown): error is HarnessOutputMissingError {
+  return error instanceof HarnessOutputMissingError;
 }
