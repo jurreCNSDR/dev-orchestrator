@@ -57,14 +57,23 @@ const stateSchema = z.object({
   ownerDecisions: z.array(decision.extend({ answer: nonempty, answeredAt: timestamp })).max(100), pendingDecision: decision.optional(),
   pendingDecisionComment: z.object({ id: z.number().int().positive().safe(), createdAt: timestamp }).strict().optional(),
   lastGitHubFailure: text.optional(),
-  pendingRemediationFindings: findings.optional(), pendingRemediationSource: z.enum(["verification", "review"]).optional(), blockedReason: text.optional(),
+  pendingRemediationFindings: findings.optional(), pendingRemediationSource: z.enum(["verification", "review"]).optional(),
+  pendingRemediationOwnerContinuation: z.boolean().optional(),
+  rejectedWrite: z.object({
+    stage: z.enum(["implementation", "remediation"]),
+    headBefore: sha.nullable(),
+    headAfter: sha.nullable(),
+  }).strict().optional(),
+  blockedReason: text.optional(),
   pullRequest: z.object({ number: z.number().int().positive(), url: nonempty.pipe(z.string().url()) }).strict().optional(), createdAt: timestamp, updatedAt: timestamp
 }).strict().superRefine((state, ctx) => {
   const fail = (message: string) => ctx.addIssue({ code: "custom", message });
   if (state.state === "WAITING_FOR_OWNER" && !state.pendingDecision) fail("WAITING_FOR_OWNER requires a pending decision");
   if (state.state === "BLOCKED" && !state.blockedReason) fail("BLOCKED requires a recovery reason");
   if (state.pendingRemediationFindings?.length && !state.pendingRemediationSource) fail("Remediation findings require a source");
+  if (state.pendingRemediationOwnerContinuation && !state.pendingRemediationFindings?.length) fail("Owner continuation requires pending remediation findings");
   if (!["FINALIZING", "READY_TO_MERGE", "COMPLETED"].includes(state.state)) return;
+  if (state.rejectedWrite) fail("Unresolved rejected write must be recovered before publication");
   if (!state.worktreePath || !state.baseSha || !state.implementationSha || !state.plan || state.execution?.status !== "COMPLETED") fail("Publication requires worktree, SHAs, plan and completed execution");
   if (state.state !== "FINALIZING" && (!state.finalSha || !state.pullRequest)) fail("Completed state requires final SHA and PR");
   if (state.pendingDecision || state.pendingRemediationFindings?.length || state.blockedReason) fail("Completed state has unresolved work");
@@ -143,6 +152,12 @@ function truncateEvidence(state: RunState): RunState {
   result.issueTitle = cut(result.issueTitle);
   if (result.blockedReason) result.blockedReason = cut(result.blockedReason);
   if (result.lastGitHubFailure) result.lastGitHubFailure = cut(result.lastGitHubFailure);
+  if (result.plan) {
+    result.plan.plan = result.plan.plan.map((item) => cut(item));
+    result.plan.affectedAreas = result.plan.affectedAreas.map((item) => cut(item));
+    result.plan.risks = result.plan.risks.map((item) => cut(item));
+    result.plan.verificationPlan = result.plan.verificationPlan.map((item) => cut(item));
+  }
   if (result.execution) {
     result.execution.summary = cut(result.execution.summary);
     result.execution.validation = result.execution.validation.map((item) => cut(item));

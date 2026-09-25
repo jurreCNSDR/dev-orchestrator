@@ -232,6 +232,32 @@ export interface RunState {
   pendingDecisionComment?: { id: number; createdAt: string };
   pendingRemediationFindings?: ReviewFinding[];
   pendingRemediationSource?: "verification" | "review";
+  /**
+   * Durable owner-continuation token for remediation NEEDS_OWNER pauses.
+   * Set only when an already-admitted remediation attempt pauses for an
+   * owner answer that arrives on a later resume (not during watch). Grants
+   * one continuation of that same attempt even when the charged counter
+   * equals the budget. Consumed before the next harness call; rejected or
+   * budget-blocked retries after consumption enforce the normal >= gate.
+   * Never set at scheduling time, so interrupted (never-ran) reservations
+   * keep blocking once exhausted.
+   */
+  pendingRemediationOwnerContinuation?: boolean;
+  /**
+   * Durable SHA boundary for a rejected write-capable harness result.
+   * Persisted when implementation/remediation produced no trustworthy
+   * structured output but left the worktree changed (dirty files or a new
+   * commit). Resume must see both a clean tree and HEAD equal to headBefore
+   * before another worker is invoked; a clean tree alone never clears a
+   * worker-created commit. Cleared atomically with the transition out of
+   * BLOCKED. `headBefore: null` means the pre-call SHA is unknown and
+   * requires manual recovery.
+   */
+  rejectedWrite?: {
+    stage: "implementation" | "remediation";
+    headBefore: string | null;
+    headAfter: string | null;
+  };
   blockedReason?: string;
   lastGitHubFailure?: string;
   pullRequest?: { number: number; url: string };

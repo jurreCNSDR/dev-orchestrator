@@ -7,8 +7,11 @@ import { GitHubClient, GitHubRequestError, GitHubTruncatedError, DEFAULT_GITHUB_
 import { CodexCliHarness, type CodingHarness } from "./harness.js";
 import { StateStore } from "./state.js";
 import {
+  CHANGED_FILES_MAX_BYTES,
   createIssueWorktree,
   diffAgainstBase,
+  GitChangedFilesOverflowError,
+  GitDiffOverflowError,
   productionGitOperations,
   removeCreatedWorktree,
   type GitOperations
@@ -40,6 +43,20 @@ import { resolveModelProfile } from "./model-policy.js";
 import { runPreflight } from "./preflight.js";
 import { formatRunStatus } from "./status.js";
 import { ActiveRunLock } from "./lock.js";
+import {
+  boundBlockerForGitHub,
+  boundDiff,
+  changedFilesOverflowBlockReason,
+  checkPromptBudget,
+  diffOverflowBlockReason,
+  diffPayloadBlockReason,
+  harnessPayloadBlockReason,
+  issuePayloadBlockReason,
+  resolvePayloadLimits,
+  type PayloadLimits,
+} from "./payloads.js";
+import { HarnessOutputMissingError, HarnessOutputOverflowError, HarnessOutputParseError } from "./harness.js";
+import { ZodError } from "zod";
 import type {
   ModelRole,
   OwnerDecisionRequest,
@@ -122,6 +139,7 @@ export class WorkflowRunner {
     const policy = compileIssueExecutionPolicy(issue.body, this.config);
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(policy)}`);
     console.log(`GitHub API bounds: ${formatGitHubLimits(this.config.githubLimits)}`);
+    console.log(`Payload bounds: ${formatPayloadLimits(this.payloadLimits())}`);
     const now = new Date().toISOString();
     let state: RunState = {
       schemaVersion: 1,
@@ -146,6 +164,8 @@ export class WorkflowRunner {
       updatedAt: now
     };
     await this.stateStore.save(state);
+
+    if (await this.blockOnOversizedIssue(state, issue)) return;
 
     const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy, pin: basePin(resolved), git: this.git });
     if (!preflight.passed) {
@@ -236,17 +256,59 @@ export class WorkflowRunner {
         specialVerifications: [],
         reviewedSha: undefined,
         pendingRemediationFindings: undefined,
-        pendingRemediationSource: undefined
+        pendingRemediationSource: undefined,
+        pendingRemediationOwnerContinuation: undefined
       } : {}),
       updatedAt: new Date().toISOString()
     };
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(state.policy)}`);
     console.log(`GitHub API bounds: ${formatGitHubLimits(this.config.githubLimits)}`);
+    console.log(`Payload bounds: ${formatPayloadLimits(this.payloadLimits())}`);
     await this.stateStore.save(state);
-    console.log(`Recovered workflow status:\n${formatRunStatus(state)}`);
+    console.log(`Recovered workflow status:\n${formatRunStatus(state, this.payloadLimits().statusBytes)}`);
+
+    // An issue that grew oversized while paused must not resume
+    // write-capable work on a truncated contract.
+    if (issuePayloadBlockReason(issue.body, this.payloadLimits())) {
+      await this.blockOnOversizedIssue(state, issue);
+      return;
+    }
 
     if (state.state === "BLOCKED") {
-      if (isAmbiguousWriteBlocker(state)) {
+      // Durable SHA boundary is the safety gate, never diagnostic wording:
+      // whenever a rejected-write record exists, recovery requires both a
+      // clean tree and HEAD equal to the pre-call SHA. A clean tree alone
+      // never clears a worker-created commit. Legacy blockers without the
+      // record keep the dirty-only check as an owner-accepted compat exception.
+      if (state.rejectedWrite) {
+        const record = state.rejectedWrite;
+        if (!state.worktreePath || !(await pathExists(state.worktreePath))) {
+          await this.block(state, issue, `${state.blockedReason}\nThe ambiguous implementation worktree is unavailable; owner inspection or cleanup is required before retrying.`);
+          return;
+        }
+        const recovered = await this.requireWorktree(state, issue);
+        if (!recovered) return;
+        const pin = worktreePin(recovered);
+        if (record.headBefore === null) {
+          await this.block(
+            state,
+            issue,
+            `${state.blockedReason}\nThe ${record.stage} process produced no trustworthy result and the pre-call HEAD is unknown (headAfter ${record.headAfter ?? "unknown"}). The runner cannot prove restoration to an unknown SHA. Preserve or archive the worktree, inspect git status/diff/log, then start a fresh run.`,
+          );
+          return;
+        }
+        const currentHead = await this.git.headSha(pin);
+        const clean = await this.git.isRepositoryClean(pin);
+        if (currentHead !== record.headBefore || !clean) {
+          const detail = !clean && currentHead !== record.headBefore
+            ? `worktree is dirty and HEAD moved from ${record.headBefore} to ${currentHead}`
+            : !clean
+              ? `worktree is still dirty at ${currentHead}`
+              : `HEAD is ${currentHead}, expected pre-call ${record.headBefore}; a clean tree alone does not accept a worker-created commit`;
+          await this.block(state, issue, `${state.blockedReason}\nRejected ${record.stage} write not yet recovered (${detail}). Reset the worktree to ${record.headBefore} (e.g. git reset --hard ${record.headBefore}) and clean untracked partial writes, then run resume. Cleaning alone discards uncommitted progress but never accepts a commit.`);
+          return;
+        }
+      } else if (isAmbiguousWriteBlocker(state)) {
         if (!state.worktreePath || !(await pathExists(state.worktreePath))) {
           await this.block(state, issue, `${state.blockedReason}\nThe ambiguous implementation worktree is unavailable; owner inspection or cleanup is required before retrying.`);
           return;
@@ -265,8 +327,15 @@ export class WorkflowRunner {
         await this.block(state, issue, `Pre-flight still fails:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
         return;
       }
-      state = { ...state, state: state.plan ? "IMPLEMENTING" : "PLANNING", blockedReason: undefined, updatedAt: new Date().toISOString() };
+      // Clear the SHA boundary atomically with the successful transition out
+      // of BLOCKED; a new rejection will persist a fresh record.
+      state = { ...state, state: state.plan ? "IMPLEMENTING" : "PLANNING", blockedReason: undefined, rejectedWrite: undefined, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
+    } else if (state.rejectedWrite) {
+      // A rejected-write record must never survive outside BLOCKED: fail
+      // closed rather than running write-capable work over untrusted writes.
+      await this.block(state, issue, `Unresolved rejected ${state.rejectedWrite.stage} write (pre-call HEAD ${state.rejectedWrite.headBefore ?? "unknown"}, observed ${state.rejectedWrite.headAfter ?? "unknown"}). Recover via resume with the worktree reset to the pre-call SHA before further execution.`);
+      return;
     }
 
     if (state.state === "WAITING_FOR_OWNER") {
@@ -285,16 +354,41 @@ export class WorkflowRunner {
   }
 
   private async planAndContinue(state: RunState, issue: GitHubIssue, options: RunnerOptions, pin: GitPin): Promise<void> {
-    const plan = await this.harness.plan(
-      this.config.repositoryPath,
-      planPrompt({
-        issueNumber: issue.number,
-        issueTitle: issue.title,
-        issueBody: issue.body,
-        policy: state.policy
-      }),
-      this.profile("plan", state)
-    );
+    if (await this.blockOnOversizedIssue(state, issue)) return;
+    const prompt = planPrompt({
+      issueNumber: issue.number,
+      issueTitle: issue.title,
+      issueBody: issue.body,
+      policy: state.policy
+    });
+    const overBudget = checkPromptBudget(prompt, this.payloadLimits().promptBytes);
+    if (overBudget) {
+      await this.block(state, issue, overBudget);
+      return;
+    }
+    let plan: Awaited<ReturnType<CodingHarness["plan"]>>;
+    try {
+      plan = await this.harness.plan(
+        this.config.repositoryPath,
+        prompt,
+        this.profile("plan", state)
+      );
+    } catch (error) {
+      if (isHarnessOutputFailure(error)) {
+        await this.block(state, issue, `Harness plan output was rejected (${errorMessage(error)}). No plan was accepted.`);
+        return;
+      }
+      if (isHarnessOutputMissing(error)) {
+        await this.block(state, issue, `Harness plan output file is missing or unreadable (${errorMessage(error)}). No plan was accepted.`);
+        return;
+      }
+      throw error;
+    }
+    const oversized = harnessPayloadBlockReason(plan, this.payloadLimits());
+    if (oversized) {
+      await this.block(state, issue, oversized);
+      return;
+    }
 
     state = { ...state, plan, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
@@ -323,7 +417,11 @@ export class WorkflowRunner {
     }
 
     if (state.pendingRemediationFindings?.length) {
-      const remediated = await this.completePendingRemediation(state, issue, options);
+      // A durable owner continuation carries the admission of its paused
+      // attempt across the WAITING_FOR_OWNER gate; otherwise this is a
+      // resumed retry subject to >= exhaustion.
+      const continuation = state.pendingRemediationOwnerContinuation === true;
+      const remediated = await this.completePendingRemediation(state, issue, options, continuation ? { freshlyScheduled: true } : undefined);
       if (!remediated) return;
       state = remediated;
     }
@@ -402,7 +500,11 @@ export class WorkflowRunner {
       state = { ...state, baseSha: await this.git.headSha(pin), updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     }
-    const inferredPolicy = strengthenPolicy(state.policy, issue.body, await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, await this.git.headSha(pin)));
+    // Filename listings are capture-bounded at the Git boundary (1 MiB
+    // anti-amplification ceiling); overflow blocks before write-capable work.
+    const strengthenFiles = await this.boundedChangedFiles(pin, `origin/${this.config.baseBranch}`, await this.git.headSha(pin), issue, state, "No write-capable work was started.");
+    if (!strengthenFiles) return (await this.stateStore.load()) ?? state;
+    const inferredPolicy = strengthenPolicy(state.policy, issue.body, strengthenFiles);
     if (JSON.stringify(inferredPolicy.requirements) !== JSON.stringify(state.policy.requirements)) {
       state = { ...state, policy: inferredPolicy, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
@@ -435,18 +537,51 @@ export class WorkflowRunner {
       }
 
       state = await this.stateStore.transition(state, "IMPLEMENTING");
-      const execution = await this.harness.implement(
-        cwd,
-        implementPrompt({
-          issueNumber: issue.number,
-          issueTitle: issue.title,
-          issueBody: issue.body,
-          policy: state.policy,
-          plan: state.plan!,
-          ownerDecisions: state.ownerDecisions
-        }),
-        this.profile("implement", state)
-      );
+      const implementPromptText = implementPrompt({
+        issueNumber: issue.number,
+        issueTitle: issue.title,
+        issueBody: issue.body,
+        policy: state.policy,
+        plan: state.plan!,
+        ownerDecisions: state.ownerDecisions
+      });
+      const implementOverBudget = checkPromptBudget(implementPromptText, this.payloadLimits().promptBytes);
+      if (implementOverBudget) {
+        await this.block(state, issue, implementOverBudget);
+        return null;
+      }
+      const implementHeadBefore = await this.git.headSha(admittedPin);
+      let execution: Awaited<ReturnType<CodingHarness["implement"]>>;
+      try {
+        execution = await this.harness.implement(
+          cwd,
+          implementPromptText,
+          this.profile("implement", state)
+        );
+      } catch (error) {
+        if (isHarnessOutputFailure(error)) {
+          await this.blockOnRejectedWrite(state, issue, {
+            stage: "implementation",
+            reason: `Harness implementation output was rejected (${errorMessage(error)}). No execution result was accepted.`,
+            headBefore: implementHeadBefore,
+          });
+          return null;
+        }
+        if (isHarnessOutputMissing(error)) {
+          await this.block(state, issue, `Harness implementation output file is missing or unreadable (${errorMessage(error)}). No execution result was accepted.`);
+          return null;
+        }
+        throw error;
+      }
+      const executionOversized = harnessPayloadBlockReason(execution, this.payloadLimits());
+      if (executionOversized) {
+        await this.blockOnRejectedWrite(state, issue, {
+          stage: "implementation",
+          reason: executionOversized,
+          headBefore: implementHeadBefore,
+        });
+        return null;
+      }
       state = { ...state, execution, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
 
@@ -480,7 +615,7 @@ export class WorkflowRunner {
         updatedAt: new Date().toISOString()
       };
       await this.stateStore.save(state);
-      const remediated = await this.completePendingRemediation(state, issue, options);
+      const remediated = await this.completePendingRemediation(state, issue, options, { freshlyScheduled: true });
       if (!remediated) return null;
       state = remediated;
       verification = state.verification!;
@@ -507,34 +642,110 @@ export class WorkflowRunner {
   private async completePendingRemediation(
     state: RunState,
     issue: GitHubIssue,
-    options: RunnerOptions
+    options: RunnerOptions,
+    admission: { freshlyScheduled: boolean } = { freshlyScheduled: false },
   ): Promise<RunState | null> {
     const findings = state.pendingRemediationFindings;
     if (!findings?.length) return state;
+    // Attempt admission: scheduling sites reserve one charged attempt and
+    // call with freshlyScheduled=true, which may run when its counter equals
+    // the maximum (0→1 with max 1 is the first budgeted attempt). Resumed
+    // retries (continueWorkflow/resume) use >= exhaustion so repeated
+    // rejected resumes cannot incur unlimited worker cost. A durable owner
+    // continuation token grants one continuation of the same attempt when a
+    // NEEDS_OWNER answer arrives on a later resume; it is consumed before the
+    // next harness call so later rejected retries still enforce >=. Both
+    // existing scheduling and rejection increments are retained (double-charge
+    // is conservative); this gate only enforces the bound.
+    const effectiveFresh = admission.freshlyScheduled || state.pendingRemediationOwnerContinuation === true;
+    const source = state.pendingRemediationSource;
+    if (source === "review") {
+      const max = this.config.maxReviewCycles ?? 2;
+      if (effectiveFresh ? state.reviewCycle > max : state.reviewCycle >= max) {
+        await this.block({ ...state, pendingRemediationOwnerContinuation: undefined }, issue, `Required review still has ${findings.length} actionable finding(s) after the review remediation budget was exhausted.`);
+        return null;
+      }
+    } else if (source === "verification") {
+      const max = this.config.maxVerificationRemediations ?? 1;
+      if (effectiveFresh ? state.verificationRemediationCycle > max : state.verificationRemediationCycle >= max) {
+        await this.block({ ...state, pendingRemediationOwnerContinuation: undefined }, issue, `Required verification still has ${findings.length} actionable finding(s) after the verification remediation budget was exhausted.`);
+        return null;
+      }
+    }
     const cwd = state.worktreePath!;
+    // Prove worktree identity before the harness window so a rejected result
+    // can be compared against the pre-call tree (see blockOnRejectedWrite).
+    const admitted = await this.requireWorktree(state, issue);
+    if (!admitted) return null;
+    const remediateHeadBefore = await this.git.headSha(worktreePin(admitted));
 
-    state = await this.stateStore.transition(state, "FIXING");
-    const result = await this.harness.remediate(
-      cwd,
-      remediationPrompt({
-        issueNumber: issue.number,
-        issueTitle: issue.title,
-        issueBody: issue.body,
-        policy: state.policy,
-        ownerDecisions: state.ownerDecisions,
-        findings
-      }),
-      this.profile("remediate", state)
-    );
+    // Consume a durable owner continuation (if any) atomically with the FIXING
+    // transition: the next harness call belongs to the admitted attempt, and
+    // any later rejected retry must face the resumed >= gate.
+    state = await this.stateStore.transition({ ...state, pendingRemediationOwnerContinuation: undefined }, "FIXING");
+    const remediationPromptText = remediationPrompt({
+      issueNumber: issue.number,
+      issueTitle: issue.title,
+      issueBody: issue.body,
+      policy: state.policy,
+      ownerDecisions: state.ownerDecisions,
+      findings
+    });
+    const remediationOverBudget = checkPromptBudget(remediationPromptText, this.payloadLimits().promptBytes);
+    if (remediationOverBudget) {
+      await this.block(state, issue, remediationOverBudget);
+      return null;
+    }
+    let result: Awaited<ReturnType<CodingHarness["remediate"]>>;
+    try {
+      result = await this.harness.remediate(
+        cwd,
+        remediationPromptText,
+        this.profile("remediate", state)
+      );
+    } catch (error) {
+      if (isHarnessOutputFailure(error)) {
+        await this.blockOnRejectedWrite(state, issue, {
+          stage: "remediation",
+          reason: `Harness remediation output was rejected (${errorMessage(error)}). No remediation result was accepted.`,
+          headBefore: remediateHeadBefore,
+        });
+        return null;
+      }
+      if (isHarnessOutputMissing(error)) {
+        await this.block(state, issue, `Harness remediation output file is missing or unreadable (${errorMessage(error)}). No remediation result was accepted.`);
+        return null;
+      }
+      throw error;
+    }
+    const remediationOversized = harnessPayloadBlockReason(result, this.payloadLimits());
+    if (remediationOversized) {
+      await this.blockOnRejectedWrite(state, issue, {
+        stage: "remediation",
+        reason: remediationOversized,
+        headBefore: remediateHeadBefore,
+      });
+      return null;
+    }
 
     if (result.status === "BLOCKED") {
       await this.block(state, issue, result.summary || result.risks.join("; "));
       return null;
     }
     if (result.status === "NEEDS_OWNER") {
-      const gated = await this.requestOwnerDecision(state, issue, result.decision!, options);
+      // Pass the admission through the owner gate: the token is set on the
+      // state entering WAITING_FOR_OWNER so both the gate checkpoint and the
+      // acknowledged comment-identity save carry it. No second save follows,
+      // so a crash after the checkpoint cannot lose the admission. Never set
+      // at scheduling time.
+      const gated = await this.requestOwnerDecision(state, issue, result.decision!, options, {
+        preserveAdmission: true,
+      });
       if (!gated) return null;
-      return this.completePendingRemediation(gated, issue, options);
+      // Owner-decision continuation belongs to the already-admitted attempt;
+      // propagate the admission flag so a budgeted NEEDS_OWNER flow is not
+      // rejected as an exhausted retry.
+      return this.completePendingRemediation(gated, issue, options, admission);
     }
 
     state = await this.stateStore.transition(state, "VERIFYING");
@@ -555,6 +766,7 @@ export class WorkflowRunner {
       verificationSha: sha,
       pendingRemediationFindings: undefined,
       pendingRemediationSource: undefined,
+      pendingRemediationOwnerContinuation: undefined,
       updatedAt: new Date().toISOString()
     };
     await this.stateStore.save(state);
@@ -576,7 +788,8 @@ export class WorkflowRunner {
 
     while (true) {
       const sha = await this.git.headSha(pin);
-      const changedFiles = await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, sha);
+      const changedFiles = await this.boundedChangedFiles(pin, `origin/${this.config.baseBranch}`, sha, issue, state, "No verification result was accepted.");
+      if (!changedFiles) return null;
       const kinds = requiredSpecialVerifications(state, issue, changedFiles);
       state = { ...state, requiredSpecialVerifications: kinds };
       await this.stateStore.save(state);
@@ -589,21 +802,54 @@ export class WorkflowRunner {
         if (existing) continue;
 
         state = await this.stateStore.transition(state, "SPECIAL_VERIFYING");
-        const result = await this.harness.verify(
-          cwd,
-          specialVerificationPrompt({
-            kind,
-            issueNumber: issue.number,
-            issueTitle: issue.title,
-            issueBody: issue.body,
-            policy: state.policy,
-            plannedVerification: state.plan?.verificationPlan ?? []
-          }),
-          this.profile(modelRoleForVerification(kind), state)
-        );
-
+        const specialPromptText = specialVerificationPrompt({
+          kind,
+          issueNumber: issue.number,
+          issueTitle: issue.title,
+          issueBody: issue.body,
+          policy: state.policy,
+          plannedVerification: state.plan?.verificationPlan ?? []
+        });
+        const specialOverBudget = checkPromptBudget(specialPromptText, this.payloadLimits().promptBytes);
+        if (specialOverBudget) {
+          await this.block(state, issue, specialOverBudget);
+          return null;
+        }
+        let result: Awaited<ReturnType<CodingHarness["verify"]>>;
+        try {
+          result = await this.harness.verify(
+            cwd,
+            specialPromptText,
+            this.profile(modelRoleForVerification(kind), state)
+          );
+        } catch (error) {
+          if (isHarnessOutputFailure(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} verification output was rejected (${errorMessage(error)}). No verification result was accepted.`);
+            return null;
+          }
+          if (isHarnessOutputMissing(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} verification output file is missing or unreadable (${errorMessage(error)}). No verification result was accepted.`);
+            return null;
+          }
+          throw error;
+        }
+        // A dirty tree after verification is a scope violation regardless of
+        // output size, so the cleanliness proof precedes payload acceptance.
         if (!(await this.git.isRepositoryClean(pin))) {
           await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
+          return null;
+        }
+        const specialOversized = harnessPayloadBlockReason(result, this.payloadLimits());
+        if (specialOversized) {
+          await this.block(state, issue, specialOversized);
           return null;
         }
 
@@ -645,7 +891,7 @@ export class WorkflowRunner {
         updatedAt: new Date().toISOString()
       };
       await this.stateStore.save(state);
-      const remediated = await this.completePendingRemediation(state, issue, options);
+      const remediated = await this.completePendingRemediation(state, issue, options, { freshlyScheduled: true });
       if (!remediated) return null;
       state = remediated;
     }
@@ -673,7 +919,31 @@ export class WorkflowRunner {
     while (true) {
       const cwd = state.worktreePath!;
       const sha = await this.git.headSha(pin);
-      const diff = await diffAgainstBase(pin, this.config.baseBranch);
+      // Filename listing is capture-bounded at the Git boundary; the full
+      // diff below is capture-bounded too, so a large generated change blocks
+      // without first materializing up to the process default in memory.
+      const changedFiles = await this.boundedChangedFiles(pin, `origin/${this.config.baseBranch}`, sha, issue, state, "Narrow the implementation scope or split the issue before review. No review verdict was recorded.");
+      if (!changedFiles) return null;
+      let rawDiff: string;
+      try {
+        rawDiff = await diffAgainstBase(pin, this.config.baseBranch, this.payloadLimits().diffBytes);
+      } catch (error) {
+        if (error instanceof GitDiffOverflowError) {
+          await this.block(state, issue, diffOverflowBlockReason(changedFiles, this.payloadLimits()));
+          return null;
+        }
+        throw error;
+      }
+      // Fail closed on oversized diffs: an incomplete diff must never yield a
+      // passing review. The file list stays visible so the owner knows what
+      // was omitted and how to narrow or split the work.
+      const oversizedDiff = diffPayloadBlockReason(rawDiff, changedFiles, this.payloadLimits());
+      if (oversizedDiff) {
+        await this.block(state, issue, oversizedDiff);
+        return null;
+      }
+      const bounded = boundDiff(rawDiff, changedFiles, this.payloadLimits().diffBytes);
+      const diff = bounded.text;
       const actionable: ReviewFinding[] = [];
 
       for (const kind of kinds) {
@@ -683,22 +953,55 @@ export class WorkflowRunner {
         if (existing) continue;
 
         state = await this.stateStore.transition(state, kind === "security" ? "SECURITY_REVIEWING" : "REVIEWING");
-        const review = await this.harness.review(
-          cwd,
-          reviewPrompt({
-            kind,
-            issueNumber: issue.number,
-            issueTitle: issue.title,
-            issueBody: issue.body,
-            policy: state.policy,
-            diff,
-            validation: state.verification?.checks.map((check) => `${check.command}: ${check.passed ? "passed" : "failed"}`) ?? []
-          }),
-          this.profile(kind === "security" ? "security-review" : "independent-review", state)
-        );
-
+        const reviewPromptText = reviewPrompt({
+          kind,
+          issueNumber: issue.number,
+          issueTitle: issue.title,
+          issueBody: issue.body,
+          policy: state.policy,
+          diff,
+          validation: state.verification?.checks.map((check) => `${check.command}: ${check.passed ? "passed" : "failed"}`) ?? []
+        });
+        const reviewOverBudget = checkPromptBudget(reviewPromptText, this.payloadLimits().promptBytes);
+        if (reviewOverBudget) {
+          await this.block(state, issue, reviewOverBudget);
+          return null;
+        }
+        let review: Awaited<ReturnType<CodingHarness["review"]>>;
+        try {
+          review = await this.harness.review(
+            cwd,
+            reviewPromptText,
+            this.profile(kind === "security" ? "security-review" : "independent-review", state)
+          );
+        } catch (error) {
+          if (isHarnessOutputFailure(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} review output was rejected (${errorMessage(error)}). No review verdict was accepted.`);
+            return null;
+          }
+          if (isHarnessOutputMissing(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} review output file is missing or unreadable (${errorMessage(error)}). No review verdict was accepted.`);
+            return null;
+          }
+          throw error;
+        }
+        // A dirty tree after review is an independence violation regardless
+        // of output size, so the cleanliness proof precedes payload acceptance.
         if (!(await this.git.isRepositoryClean(pin))) {
           await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
+          return null;
+        }
+        const reviewOversized = harnessPayloadBlockReason(review, this.payloadLimits());
+        if (reviewOversized) {
+          await this.block(state, issue, reviewOversized);
           return null;
         }
 
@@ -732,7 +1035,7 @@ export class WorkflowRunner {
         updatedAt: new Date().toISOString()
       };
       await this.stateStore.save(state);
-      const remediated = await this.completePendingRemediation(state, issue, options);
+      const remediated = await this.completePendingRemediation(state, issue, options, { freshlyScheduled: true });
       if (!remediated) return null;
       state = remediated;
 
@@ -821,7 +1124,8 @@ export class WorkflowRunner {
           findings,
           reviewsRequired: state.policy.requirements.freshIndependentReview || state.policy.requirements.adversarialSecurityReview,
           workflowRequirements: state.policy.requirements,
-          historyDate: state.createdAt.slice(0, 10)
+          historyDate: state.createdAt.slice(0, 10),
+          publicHistoryBytes: this.payloadLimits().publicHistoryBytes
         });
         // Narrow the swap window to the minimum: re-prove the exact record
         // files `prepare` produced, against the same binding, before apply.
@@ -847,7 +1151,10 @@ export class WorkflowRunner {
         finalSha = await this.git.isRepositoryClean(pin) ? currentSha : await this.git.commitAll(pin, `Finalize #${issue.number}: ${issue.title}`);
       } else {
         const parent = await this.git.parentSha(pin, "HEAD");
-        const files = await this.git.changedFilesBetween(pin, state.reviewedSha!, currentSha);
+        // The file-boundary proof is required: without it reconciliation must
+        // not proceed. Overflow blocks instead of guessing.
+        const files = await this.boundedChangedFiles(pin, state.reviewedSha!, currentSha, issue, state, "Finalization cannot proceed without its file-boundary proof.");
+        if (!files) return;
         const unexpected = files.filter((file) => !allowed.has(file));
         if (parent !== state.reviewedSha || unexpected.length || !(await this.git.isRepositoryClean(pin))) {
           await this.block(state, issue, `Cannot reconcile finalization safely: expected one clean commit from reviewed SHA ${state.reviewedSha} changing only ${[...allowed].join(" and ")}; found parent ${parent ?? "none"}, files ${files.join(", ") || "none"}.`);
@@ -878,6 +1185,7 @@ export class WorkflowRunner {
             reviewsRequired: state.policy.requirements.freshIndependentReview || state.policy.requirements.adversarialSecurityReview,
             workflowRequirements: state.policy.requirements,
             historyDate: state.createdAt.slice(0, 10),
+            publicHistoryBytes: this.payloadLimits().publicHistoryBytes,
             sourceBacklog: await this.git.fileAtCommit(pin, state.reviewedSha!, this.config.backlogPath),
             sourceChangelog: await this.git.fileAtCommit(pin, state.reviewedSha!, this.config.changelogPath)
           });
@@ -890,7 +1198,9 @@ export class WorkflowRunner {
       }
 
       const finalParent = finalSha === state.reviewedSha ? null : await this.git.parentSha(pin, finalSha);
-      const finalFiles = finalSha === state.reviewedSha ? [] : await this.git.changedFilesBetween(pin, state.reviewedSha!, finalSha);
+      // Same file-boundary requirement before publication: no proof, no push.
+      const finalFiles = finalSha === state.reviewedSha ? [] : await this.boundedChangedFiles(pin, state.reviewedSha!, finalSha, issue, state, "Finalization cannot proceed without its file-boundary proof.");
+      if (!finalFiles) return;
       if (finalSha !== state.reviewedSha && (finalParent !== state.reviewedSha || finalFiles.some((file) => !allowed.has(file)))) {
         await this.block(state, issue, `Finalization commit ${finalSha} does not match the reviewed SHA and allowed-record boundary.`);
         return;
@@ -934,7 +1244,7 @@ export class WorkflowRunner {
       title: issue.title,
       head: state.branch,
       base: this.config.baseBranch,
-      body: buildPullRequestBody({ issueNumber: issue.number, execution: state.execution!, verification, findings, workflowRequirements: state.policy.requirements })
+      body: buildPullRequestBody({ issueNumber: issue.number, execution: state.execution!, verification, findings, workflowRequirements: state.policy.requirements, publicHistoryBytes: this.payloadLimits().publicHistoryBytes })
     });
     state = { ...state, pullRequest: pr, updatedAt: new Date().toISOString() };
     state = await this.stateStore.transition(state, "READY_TO_MERGE");
@@ -945,9 +1255,19 @@ export class WorkflowRunner {
     state: RunState,
     issue: GitHubIssue,
     decision: OwnerDecisionRequest,
-    options: RunnerOptions
+    options: RunnerOptions,
+    remediation?: { preserveAdmission: true },
   ): Promise<RunState | null> {
-    state = { ...state, pendingDecision: decision, pendingDecisionComment: undefined, updatedAt: new Date().toISOString() };
+    // Remediation NEEDS_OWNER pauses carry a one-shot admission continuation
+    // for an answer arriving on a later resume. It is set on the state
+    // entering WAITING_FOR_OWNER so both the gate checkpoint and the
+    // acknowledged comment-identity save persist it; a crash after either
+    // save still leaves the admission durable. Plan/implementation callers
+    // pass nothing, so the token is never set outside remediation. A request
+    // with no acknowledged comment identity still cannot resume automatically
+    // (see the throw below and waitForDecision's identity requirement).
+    const gateEntry = remediation?.preserveAdmission ? { pendingRemediationOwnerContinuation: true as const } : {};
+    state = { ...state, ...gateEntry, pendingDecision: decision, pendingDecisionComment: undefined, updatedAt: new Date().toISOString() };
     state = await this.stateStore.transition(state, "WAITING_FOR_OWNER");
     const request = await this.github.comment(
       issue.number,
@@ -1012,12 +1332,107 @@ export class WorkflowRunner {
 
   private async block(state: RunState, issue: Pick<GitHubIssue, "number">, reason: string): Promise<RunState> {
     const blocked = await this.stateStore.transition({ ...state, blockedReason: reason }, "BLOCKED");
-    await this.github.comment(issue.number, `## Workflow blocked\n\n${reason}\n\nResolve the blocker, then run \`resume\`.`);
+    // Bound the external diagnostic independently of the durable copy: the
+    // saved state keeps up to STATE_LIMITS.string bytes, but the GitHub
+    // comment is capped lower with an explicit marker so crafted headings,
+    // paths or command output cannot be amplified into an oversized public
+    // comment.
+    const external = boundBlockerForGitHub(reason).text;
+    await this.github.comment(issue.number, `## Workflow blocked\n\n${external}\n\nResolve the blocker, then run \`resume\`.`);
     return blocked;
+  }
+
+  /**
+   * Capture-bounded changed-file read. The Git boundary caps filename output
+   * (1 MiB anti-amplification ceiling); overflow maps to a concise content-free
+   * BLOCKED handoff with a site-specific outcome and returns null so callers
+   * stop without a file-boundary proof. Non-overflow errors propagate.
+   */
+  private async boundedChangedFiles(
+    pin: GitPin,
+    fromRef: string,
+    toRef: string,
+    issue: GitHubIssue,
+    state: RunState,
+    outcome: string,
+  ): Promise<string[] | null> {
+    try {
+      return await this.git.changedFilesBetween(pin, fromRef, toRef);
+    } catch (error) {
+      if (error instanceof GitChangedFilesOverflowError) {
+        await this.block(state, issue, changedFilesOverflowBlockReason(CHANGED_FILES_MAX_BYTES, outcome));
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Reject untrustworthy write-capable harness output (oversized payload or
+   * malformed/overflowing structured result) without guessing about the
+   * worktree it may have modified. Identity is re-proved after the harness
+   * window; when the tree changed (dirty files or a new commit), the blocker
+   * persists a durable SHA boundary so resume enforces reset to the pre-call
+   * HEAD (a clean tree alone never accepts a worker-created commit). The
+   * rejected attempt is charged against the remediation budget so repeated
+   * resumes cannot retry rejected remediation without limit. Diagnostics never
+   * control the safety gate: resume enforces `state.rejectedWrite` directly.
+   */
+  private async blockOnRejectedWrite(
+    state: RunState,
+    issue: GitHubIssue,
+    input: { stage: "implementation" | "remediation"; reason: string; headBefore: string | null }
+  ): Promise<null> {
+    const after = await this.requireWorktree(state, issue);
+    if (!after) return null;
+    const afterPin = worktreePin(after);
+    const headAfter = await this.git.headSha(afterPin);
+    const dirty = !(await this.git.isRepositoryClean(afterPin));
+    const changed = input.headBefore === null || headAfter !== input.headBefore || dirty;
+    let next = state;
+    if (state.pendingRemediationSource === "review") {
+      next = { ...next, reviewCycle: next.reviewCycle + 1 };
+    } else if (state.pendingRemediationSource === "verification") {
+      next = { ...next, verificationRemediationCycle: next.verificationRemediationCycle + 1 };
+    }
+    if (changed) {
+      next = {
+        ...next,
+        rejectedWrite: { stage: input.stage, headBefore: input.headBefore, headAfter },
+      };
+      await this.block(
+        next,
+        issue,
+        `The ${input.stage} process left uncommitted changes or a new commit but produced no trustworthy structured result. Refusing to guess whether the partial write is safe to resume. ` +
+          `Rejection: ${input.reason} ` +
+          `Retained ${(next.pendingRemediationFindings?.length ?? 0)} pending finding(s) for inspection. ` +
+          `Inspect the worktree (git status/diff), reset to the pre-call HEAD ${input.headBefore ?? "unknown"} and clean untracked partial writes explicitly, then run resume. A clean tree alone does not accept a worker-created commit; cleaning also discards uncommitted implementation progress.`
+      );
+      return null;
+    }
+    next = { ...next, rejectedWrite: undefined };
+    await this.block(next, issue, input.reason);
+    return null;
   }
 
   private profile(role: ModelRole, state: RunState) {
     return resolveModelProfile(role, state.policy, this.config.modelPolicy);
+  }
+
+  private payloadLimits(): PayloadLimits {
+    return resolvePayloadLimits(this.config.payloadLimits);
+  }
+
+  /**
+   * Fail closed on oversized issue contracts. Policy parsing uses the complete
+   * body, but no harness call or passing gate may proceed on a truncated
+   * contract. Returns the blocked state after recording the handoff.
+   */
+  private async blockOnOversizedIssue(state: RunState, issue: GitHubIssue): Promise<RunState | null> {
+    const reason = issuePayloadBlockReason(issue.body, this.payloadLimits());
+    if (!reason) return null;
+    await this.block(state, issue, reason);
+    return (await this.stateStore.load()) ?? state;
   }
 
   private async withLock<T>(work: () => Promise<T>): Promise<T> {
@@ -1074,6 +1489,10 @@ const defaultCommandLimits = { timeoutMs: 120_000, maxOutputBytes: 256 * 1024 };
 function formatGitHubLimits(limits?: { perPage: number; maxPages: number; maxRetries: number; baseDelayMs: number }): string {
   const resolved = { ...DEFAULT_GITHUB_LIMITS, ...limits };
   return `${resolved.maxPages} pages x ${resolved.perPage} items, ${resolved.maxRetries} retries`;
+}
+
+function formatPayloadLimits(limits: PayloadLimits): string {
+  return `issue ${limits.issueBodyBytes}B, diff ${limits.diffBytes}B, prompt ${limits.promptBytes}B, finding ${limits.findingBytes}B, decision ${limits.decisionBytes}B, status ${limits.statusBytes}B, history ${limits.publicHistoryBytes}B`;
 }
 
 function branchName(issueNumber: number, title: string): string {
@@ -1159,4 +1578,20 @@ function isAmbiguousWriteBlocker(state: RunState): boolean {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Harness output failures: overflow, malformed JSON, or structured-validation failure. */
+function isHarnessOutputFailure(error: unknown): error is HarnessOutputOverflowError | HarnessOutputParseError | ZodError {
+  return error instanceof HarnessOutputOverflowError || error instanceof HarnessOutputParseError || error instanceof ZodError;
+}
+
+/**
+ * Missing/unreadable harness output files, classified at the read boundary
+ * only. Plain BLOCKED recovery (owner-accepted exception to ambiguous-write
+ * handling): the runner must not infer partial writes from a missing result,
+ * nor catch arbitrary ENOENT/permission failures from the harness executable
+ * or working directory.
+ */
+function isHarnessOutputMissing(error: unknown): error is HarnessOutputMissingError {
+  return error instanceof HarnessOutputMissingError;
 }

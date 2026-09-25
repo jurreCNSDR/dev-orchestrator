@@ -252,7 +252,17 @@ when truncated. Reads require a regular, non-symlink file and consume at most
 1 MiB plus one detection byte. Limits are 1 MiB serialized state, 16,000 UTF-8
 bytes per ordinary string, 256 KiB per command output, 100 collection entries,
 and 20 decision options/record destinations. Commands/argv, policy, paths and
-owner decisions are never truncated. Publication states require passing evidence
+owner decisions are never truncated. Prompt, diff and workflow-evidence
+payloads have additional configured ceilings (`payloadLimits` in
+`workflow.yml`, defaults in `src/payloads.ts`): 32 KiB issue contracts,
+128 KiB diffs, 256 KiB assembled prompts, 16 KiB finding/decision fields,
+8 KiB status output and 4 KiB public-history summaries. Finding/decision
+acceptance is clamped to the durable 16 KiB per-string ceiling, so validated
+harness output always survives persistence untruncated. Policy parsing uses
+the complete issue body; bounding applies to prompt construction, durable
+evidence and operator/public output. Harness output files are read bounded
+(1 MiB) before parsing, and stage schemas enforce the durable string and
+collection ceilings. Publication states require passing evidence
 matching the implementation SHA, applicable review/special gates and complete
 execution; merge-ready/completed states also require final SHA and PR metadata.
 Conditional special-verification gate selection is persisted. Decision consumption
@@ -551,6 +561,67 @@ If implementation changes, stale review/special-verification evidence cannot be 
 Before finalization, `HEAD` must match the reviewed implementation SHA.
 
 Finalization may then change only explicitly allowed project-record files such as backlog/changelog.
+
+### Payload bounds and fail-closed oversized inputs
+
+Issue contracts are section-aware bounded (workflow requirements, acceptance
+criteria, verification requirements, dependencies, risk and goal preserved
+first) with explicit original/retained/omitted-section metadata. Diffs keep
+the changed-file list visible when the body is cut. Every truncation carries
+a deterministic `...[payload truncated by dev-orchestrator...]...` marker
+without splitting UTF-8 characters. Metadata and body share one byte budget:
+headings and file paths are capped with omission counts, so every bounded
+output holds its exact ceiling including tiny budgets. The external GitHub
+blocker comment is capped independently (8 KiB) below the durable copy.
+
+Oversized issue contracts and diffs block with an actionable narrow-or-split
+handoff before any harness call or passing gate; the review full-diff read is
+capture-bounded at the Git boundary (`diffBytes`), and capture overflow maps
+to the same narrow-or-split blocker with the capped file list and no verdict,
+without materializing the full diff or retaining its bytes in the error.
+Changed-file listings are capture-bounded too (1 MiB anti-amplification
+ceiling, separate from the review budget): `changedFilesBetween` overflows to
+a concise content-free BLOCKED handoff at every call site (policy
+strengthening, special verification, review, and both finalization
+file-boundary proofs), and finalization never proceeds without its
+file-boundary proof. Oversized assembled prompts
+block for the same reason. Oversized harness decisions/findings are rejected
+before they can become accepted evidence. Malformed harness JSON becomes a
+parse rejection through the same handler; missing/unreadable output files are
+classified at the read boundary only and produce a plain BLOCKED handoff (an
+owner-accepted exception to ambiguous-write handling, not a SHA-gated
+recovery). Rejected write-capable output (implementation/remediation)
+persists a durable SHA boundary (`rejectedWrite { stage, headBefore,
+headAfter }`) when the tree changed, so resume requires both a clean tree
+and HEAD equal to the pre-call SHA before another worker is invoked; a clean
+tree alone never accepts a worker-created commit. An unknown pre-call SHA
+(`headBefore: null`) requires manual recovery. The SHA gate is enforced from
+the durable record, never from diagnostic wording, and is cleared atomically
+with the transition out of BLOCKED; publication states reject unresolved
+`rejectedWrite`. Legacy blockers without the record keep dirty-only recovery
+as an owner-accepted compatibility exception. Rejected remediation attempts
+retain double-charge accounting (scheduling plus rejection increments);
+`completePendingRemediation` enforces admission with a fresh-vs-resumed
+distinction so the first freshly scheduled attempt may run at the budget
+while resumed retries use `>=` exhaustion without invoking workers. A durable
+one-shot owner-continuation token (`pendingRemediationOwnerContinuation`)
+preserves that admission when a `NEEDS_OWNER` answer arrives on a later
+resume; it is set on the state entering `WAITING_FOR_OWNER` so both the gate
+checkpoint and the acknowledged comment-identity save carry it (a crash after
+either save still leaves the admission durable), consumed before the next
+harness call, never set at scheduling
+time, and cleared with pending findings, so interrupted reservations still
+block once exhausted and later rejected retries still enforce `>=`. A gate
+request with no acknowledged comment identity still cannot resume
+automatically.
+Status output keeps only recent failures plus explicit omission counts within
+its byte ceiling. Changelog bodies use the configured public-history budget
+with an assembled-record cap. PR bodies apply an independent conservative
+project ceiling of 60,000 UTF-8 bytes (`min(publicHistoryBytes*4, 60000)`,
+not GitHub's documented maximum) with essentials reserved first (issue
+reference, gate outcomes, validation totals, omission notices) and bounded
+check names, follow-up titles and delivery summary fitted into the remainder,
+without duplicating command output, finding evidence or owner answers.
 
 ---
 

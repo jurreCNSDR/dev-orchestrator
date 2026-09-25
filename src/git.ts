@@ -19,7 +19,7 @@ function fail(message: string): never {
  * invocation), and `--work-tree` selects the validated worktree even when
  * retained configuration conflicts.
  */
-async function git(pin: GitPin, args: string[], options: { stdio?: GitStdio; reject?: boolean } = {}) {
+async function git(pin: GitPin, args: string[], options: { stdio?: GitStdio; reject?: boolean; maxOutputBytes?: number } = {}) {
   return execa("git", [...repoPinArgs(pin), ...args], { cwd: pin.worktree, env: executionGitEnv(), ...options });
 }
 
@@ -113,9 +113,36 @@ export async function removeCreatedWorktree(input: { pin: GitPin; branch: string
   }
 }
 
-export async function diffAgainstBase(pin: GitPin, baseBranch: string): Promise<string> {
-  const { stdout } = await git(pin, ["diff", `origin/${baseBranch}`]);
-  return stdout;
+export async function diffAgainstBase(pin: GitPin, baseBranch: string, maxBytes?: number): Promise<string> {
+  if (maxBytes === undefined) {
+    const { stdout } = await git(pin, ["diff", `origin/${baseBranch}`]);
+    return stdout;
+  }
+  // Capture-bounded read: a generated change larger than the review-diff
+  // budget must block without first materializing up to the 100 MiB process
+  // default in memory. Overflow carries only the budget, never diff content.
+  const result = await git(pin, ["diff", `origin/${baseBranch}`], { maxOutputBytes: maxBytes, reject: false });
+  if (result.failure === "output-limit" || result.truncated) {
+    throw new GitDiffOverflowError(maxBytes);
+  }
+  if (result.failure) {
+    throw new Error(`git diff failed (${result.failure})`);
+  }
+  return result.stdout;
+}
+
+/**
+ * Thrown when a review diff exceeds its capture budget. The runner maps this
+ * to the bounded narrow-or-split blocker with the capped file list; no diff
+ * bytes are retained in the error.
+ */
+export class GitDiffOverflowError extends Error {
+  constructor(public readonly maxBytes: number) {
+    super(
+      `Implementation diff exceeds the ${maxBytes} byte review budget during capture. Narrow the implementation scope or split the issue before review. No review verdict was recorded.`,
+    );
+    this.name = "GitDiffOverflowError";
+  }
 }
 
 export async function diffBetween(pin: GitPin, fromRef: string, toRef = "HEAD"): Promise<string> {
@@ -123,9 +150,38 @@ export async function diffBetween(pin: GitPin, fromRef: string, toRef = "HEAD"):
   return stdout;
 }
 
-export async function changedFilesBetween(pin: GitPin, fromRef: string, toRef = "HEAD"): Promise<string[]> {
-  const { stdout } = await git(pin, ["diff", "--name-only", fromRef, toRef]);
-  return stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+/**
+ * Anti-amplification ceiling for filename-listing reads (`git diff
+ * --name-only`). Generous on purpose: legitimate file lists stay far below
+ * it, while a change spanning very many files cannot force the 100 MiB
+ * process default into memory before the workflow blocks. Separate from the
+ * review-diff product budget.
+ */
+export const CHANGED_FILES_MAX_BYTES = 1024 * 1024;
+
+export async function changedFilesBetween(pin: GitPin, fromRef: string, toRef = "HEAD", maxBytes: number = CHANGED_FILES_MAX_BYTES): Promise<string[]> {
+  // Capture-bounded read like diffAgainstBase: overflow carries only the
+  // budget, never filename bytes.
+  const result = await git(pin, ["diff", "--name-only", fromRef, toRef], { maxOutputBytes: maxBytes, reject: false });
+  if (result.failure === "output-limit" || result.truncated) {
+    throw new GitChangedFilesOverflowError(maxBytes);
+  }
+  if (result.failure) {
+    throw new Error(`git diff --name-only failed (${result.failure})`);
+  }
+  return result.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+
+/**
+ * Thrown when a changed-file listing exceeds its capture budget. Carries only
+ * the budget, never filename bytes. The runner maps this to a concise BLOCKED
+ * handoff at each call site.
+ */
+export class GitChangedFilesOverflowError extends Error {
+  constructor(public readonly maxBytes: number) {
+    super(`Changed-file list exceeds the ${maxBytes} byte capture bound.`);
+    this.name = "GitChangedFilesOverflowError";
+  }
 }
 
 export async function headSha(pin: GitPin): Promise<string> {
