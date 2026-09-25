@@ -278,15 +278,20 @@ describe("GitHub review regressions", () => {
     expect(stub.calls).toHaveLength(3);
   });
 
-  it("waits past a same-second decision reply instead of replaying it", async () => {
-    // Strict `>` boundary: a reply stamped in the request's own second is
-    // not an answer yet. The owner gate waits for a strictly later reply.
+  it("never accepts a same-second decision reply; only a new later reply counts", async () => {
+    // Strict `>` boundary against the fixed request timestamp: a reply
+    // stamped in the request's own second is never an answer. Re-polling the
+    // unchanged window still returns null; the owner must post a new reply
+    // with a strictly later creation timestamp.
     const comments = [
       { ...comment(OWNER, "## Owner decision required", "2026-01-01T00:05:00Z"), id: 3 },
       { ...comment(OWNER, "/decision same second", "2026-01-01T00:05:00Z"), id: 4 }
     ];
     expect(selectDecisionComment(comments, OWNER, "2026-01-01T00:05:00Z", 3)).toBeNull();
-    expect(await client(new StubOctokit(comments)).latestDecision(13, "2026-01-01T00:05:00Z", 3)).toBeNull();
+    const api = client(new StubOctokit(comments));
+    expect(await api.latestDecision(13, "2026-01-01T00:05:00Z", 3)).toBeNull();
+    // Waiting and polling again changes nothing while the window is unchanged.
+    expect(await api.latestDecision(13, "2026-01-01T00:05:00Z", 3)).toBeNull();
     comments.push({ ...comment(OWNER, "/decision later", "2026-01-01T00:05:01Z"), id: 5 });
     expect(await client(new StubOctokit(comments)).latestDecision(13, "2026-01-01T00:05:00Z", 3)).toBe("later");
   });

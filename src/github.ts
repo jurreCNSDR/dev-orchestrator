@@ -100,9 +100,11 @@ export function selectDecisionComment(
     .at(-1);
   const threshold = Math.max(Date.parse(latestRequest?.created_at ?? "") || 0, Date.parse(sinceIso ?? "") || 0);
 
-  // Strict `>` is deliberate: a reply stamped in the same second as the
-  // request anchor waits for the next poll rather than risking replay of an
-  // ambiguous same-second answer. Replay safety beats one-second latency.
+  // Strict `>` is deliberate: a reply whose creation timestamp is not
+  // strictly later than the request anchor is never accepted for that
+  // request, no matter how often the window is re-polled. Selection compares
+  // immutable creation time, so editing the reply does not help either; the
+  // owner must post a new reply with a strictly later creation timestamp.
   const candidates = comments
     .filter((comment) => comment.user?.login === owner)
     .filter((comment) => !threshold || Date.parse(comment.created_at ?? "") > threshold)

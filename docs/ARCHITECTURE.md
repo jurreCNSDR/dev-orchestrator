@@ -447,8 +447,10 @@ query overlap), never operational `updatedAt` or a response-completion cursor.
 GitHub's `since` filters **updated** comments; selection independently excludes
 comments preceding the stored ID/time and still honors newer owner-authored
 request headings. Replies must be strictly later than the request timestamp.
-A reply stamped in the same second as the request is not an answer yet; the
-gate waits conservatively rather than risking replay of an ambiguous answer.
+A reply stamped in the same second as the request is never accepted for that
+request: re-polling the unchanged window still returns null, and editing the
+reply does not help because selection uses creation time. The owner must post
+a new reply with a strictly later creation timestamp.
 An empty poll waits before retrying the same bounded request window, avoiding
 missed replies during an in-flight response or restart. Lookup failures leave
 the gate waiting; a pending decision cannot enter write-capable execution.
