@@ -7,6 +7,7 @@ import type { Octokit } from "@octokit/rest";
 import {
   DEFAULT_GITHUB_LIMITS,
   GitHubClient,
+  GitHubRequestError,
   GitHubTruncatedError,
   matchOpenPullRequestForIssue,
   selectDecisionComment
@@ -27,7 +28,7 @@ interface PullStub {
   number: number;
   html_url: string;
   head: { ref: string; repo: { full_name: string } };
-  base: { ref: string; repo: { full_name: string } };
+  base?: { ref: string; repo: { full_name: string } };
   body: string | null;
 }
 
@@ -277,6 +278,19 @@ describe("GitHub review regressions", () => {
     expect(stub.calls).toHaveLength(3);
   });
 
+  it("waits past a same-second decision reply instead of replaying it", async () => {
+    // Strict `>` boundary: a reply stamped in the request's own second is
+    // not an answer yet. The owner gate waits for a strictly later reply.
+    const comments = [
+      { ...comment(OWNER, "## Owner decision required", "2026-01-01T00:05:00Z"), id: 3 },
+      { ...comment(OWNER, "/decision same second", "2026-01-01T00:05:00Z"), id: 4 }
+    ];
+    expect(selectDecisionComment(comments, OWNER, "2026-01-01T00:05:00Z", 3)).toBeNull();
+    expect(await client(new StubOctokit(comments)).latestDecision(13, "2026-01-01T00:05:00Z", 3)).toBeNull();
+    comments.push({ ...comment(OWNER, "/decision later", "2026-01-01T00:05:01Z"), id: 5 });
+    expect(await client(new StubOctokit(comments)).latestDecision(13, "2026-01-01T00:05:00Z", 3)).toBe("later");
+  });
+
   it("fetches only the relevant window out of 10,000 historical comments", async () => {
     const comments = [...fillerComments(10_000),
       comment(OWNER, "## Owner decision required", "2026-02-01T00:00:00Z"),
@@ -297,12 +311,43 @@ describe("GitHub review regressions", () => {
   it.each(["fork", "base", "branch", "repository"])("refuses publication reuse on a misleading %s", async (kind) => {
     const candidate = pull(1, "issue/13-fix", "Fixes #13");
     if (kind === "fork") candidate.head.repo.full_name = "attacker/fork";
-    if (kind === "base") candidate.base.ref = "other";
+    if (kind === "base") candidate.base!.ref = "other";
     if (kind === "branch") candidate.head.ref = "unrelated";
-    if (kind === "repository") candidate.base.repo.full_name = "owner/other";
+    if (kind === "repository") candidate.base!.repo.full_name = "owner/other";
     const api = client(new StubOctokit([], [candidate]));
     expect(await api.findOpenPullRequestForIssue(13)).toEqual({ number: 1, url: candidate.html_url });
     await expect(api.findOpenPullRequestForIssue(13, { head: "issue/13-fix", base: "main" })).rejects.toThrow("conflicts");
+  });
+
+  it("finds the exact target on a later page despite an earlier misleading reference", async () => {
+    const misleading = pull(1, "unrelated-branch", "Fixes #13");
+    const exact = pull(2, "issue/13-fix");
+    const stub = new StubOctokit([], [misleading, exact]);
+    const found = await client(stub, { perPage: 1, maxPages: 3 }).findOpenPullRequestForIssue(13, { head: "issue/13-fix", base: "main" });
+    expect(found).toEqual({ number: 2, url: "https://example.test/pulls/2" });
+    // Scanned past the misleading first page, still bounded.
+    expect(stub.calls).toHaveLength(2);
+  });
+
+  it("still blocks on a misleading-only reference after scanning the window", async () => {
+    const misleading = pull(1, "unrelated-branch", "Fixes #13");
+    const stub = new StubOctokit([], [misleading]);
+    await expect(
+      client(stub, { perPage: 1, maxPages: 3 }).findOpenPullRequestForIssue(13, { head: "issue/13-fix", base: "main" })
+    ).rejects.toThrow("conflicts");
+    // Full bounded window examined: short page terminates, no reuse.
+    expect(stub.calls).toHaveLength(2);
+  });
+
+  it("fails closed with a sanitized error on a pull entry with missing base", async () => {
+    const malformed = pull(1, "issue/13-fix") as PullStub & { base?: unknown };
+    delete malformed.base;
+    const api = client(new StubOctokit([], [malformed as PullStub]));
+    const error = await api.findOpenPullRequestForIssue(13, { head: "issue/13-fix", base: "main" }).catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(GitHubRequestError);
+    expect(error).not.toBeInstanceOf(TypeError);
+    expect((error as Error).message).toContain("missing base");
+    expect((error as Error).message).not.toContain("secret");
   });
 
   it("reconciles only the exact publication target", async () => {
@@ -333,9 +378,11 @@ describe("GitHub review regressions", () => {
     expect(waits[0]).toBeGreaterThan(14_000);
     expect(waits[0]).toBeLessThanOrEqual(16_000);
     expect(stub.calls).toHaveLength(2);
-    for (const limits of [{ maxRetries: Infinity }, { maxPages: 0 }, { perPage: 101 }, { baseDelayMs: -1 }]) {
+    for (const limits of [{ maxRetries: Infinity }, { maxPages: 0 }, { perPage: 0 }, { perPage: 101 }, { baseDelayMs: -1 }]) {
       expect(() => client(stub, limits)).toThrow("Invalid GitHub limit");
     }
+    // Aligned lower bound: perPage 1 is accepted by the client.
+    expect(() => client(stub, { perPage: 1 })).not.toThrow();
   });
 
   it.each(["createComment", "update", "create"])("does not replay an ambiguous %s write", async (method) => {
@@ -405,5 +452,23 @@ describe("githubLimits configuration", () => {
       "utf8"
     );
     await expect(loadConfig(invalid)).rejects.toThrow();
+
+    const aligned = join(root, "aligned.yml");
+    await writeFile(
+      aligned,
+      ["repository: owner/repo", "repositoryPath: /tmp/repo", "githubLimits:", "  perPage: 1"].join("\n"),
+      "utf8"
+    );
+    expect((await loadConfig(aligned)).githubLimits?.perPage).toBe(1);
+
+    for (const perPage of [0, 101]) {
+      const bad = join(root, `bad-perpage-${perPage}.yml`);
+      await writeFile(
+        bad,
+        ["repository: owner/repo", "repositoryPath: /tmp/repo", "githubLimits:", `  perPage: ${perPage}`].join("\n"),
+        "utf8"
+      );
+      await expect(loadConfig(bad)).rejects.toThrow();
+    }
   });
 });

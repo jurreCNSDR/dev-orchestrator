@@ -45,7 +45,7 @@ const ConfigSchema = z.object({
     maxOutputBytes: z.number().int().min(MIN_OUTPUT_BYTES).max(10 * 1024 * 1024).default(256 * 1024)
   }).default({ timeoutMs: 120_000, maxOutputBytes: 256 * 1024 }),
   githubLimits: z.object({
-    perPage: z.number().int().min(10).max(100).default(DEFAULT_GITHUB_LIMITS.perPage),
+    perPage: z.number().int().min(1).max(100).default(DEFAULT_GITHUB_LIMITS.perPage),
     maxPages: z.number().int().min(1).max(10).default(DEFAULT_GITHUB_LIMITS.maxPages),
     maxRetries: z.number().int().min(0).max(5).default(DEFAULT_GITHUB_LIMITS.maxRetries),
     baseDelayMs: z.number().int().min(0).max(30_000).default(DEFAULT_GITHUB_LIMITS.baseDelayMs)
