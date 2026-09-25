@@ -252,7 +252,13 @@ when truncated. Reads require a regular, non-symlink file and consume at most
 1 MiB plus one detection byte. Limits are 1 MiB serialized state, 16,000 UTF-8
 bytes per ordinary string, 256 KiB per command output, 100 collection entries,
 and 20 decision options/record destinations. Commands/argv, policy, paths and
-owner decisions are never truncated. Publication states require passing evidence
+owner decisions are never truncated. Prompt, diff and workflow-evidence
+payloads have additional configured ceilings (`payloadLimits` in
+`workflow.yml`, defaults in `src/payloads.ts`): 32 KiB issue contracts,
+128 KiB diffs, 256 KiB assembled prompts, 16 KiB finding/decision fields,
+8 KiB status output and 4 KiB public-history summaries. Policy parsing uses
+the complete issue body; bounding applies to prompt construction, durable
+evidence and operator/public output. Publication states require passing evidence
 matching the implementation SHA, applicable review/special gates and complete
 execution; merge-ready/completed states also require final SHA and PR metadata.
 Conditional special-verification gate selection is persisted. Decision consumption
@@ -551,6 +557,24 @@ If implementation changes, stale review/special-verification evidence cannot be 
 Before finalization, `HEAD` must match the reviewed implementation SHA.
 
 Finalization may then change only explicitly allowed project-record files such as backlog/changelog.
+
+### Payload bounds and fail-closed oversized inputs
+
+Issue contracts are section-aware bounded (workflow requirements, acceptance
+criteria, verification requirements, dependencies, risk and goal preserved
+first) with explicit original/retained/omitted-section metadata. Diffs keep
+the changed-file list visible when the body is cut. Every truncation carries
+a deterministic `...[payload truncated by dev-orchestrator...]...` marker
+without splitting UTF-8 characters.
+
+Oversized issue contracts and diffs block with an actionable narrow-or-split
+handoff before any harness call or passing gate; oversized assembled prompts
+block for the same reason. Oversized harness decisions/findings are rejected
+before they can become accepted evidence. Status output keeps only recent
+failures plus explicit omission counts within its byte ceiling. Changelog and
+PR bodies reference evidence (check names, gate outcomes, bounded summaries
+and material follow-up titles) without duplicating command output, finding
+evidence or owner answers.
 
 ---
 

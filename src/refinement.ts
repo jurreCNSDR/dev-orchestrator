@@ -8,6 +8,7 @@ import { formatResolvedPaths, normalizeConfigPaths } from "./paths.js";
 import { compileIssueExecutionPolicy, findWorkflowPolicyWeakenings } from "./workflow-requirements.js";
 import { resolveModelProfile } from "./model-policy.js";
 import { validateRefinementResult } from "./harness.js";
+import { boundIssueContract, checkPromptBudget, resolvePayloadLimits } from "./payloads.js";
 import type { RefinementResult } from "./types.js";
 
 export interface RefinementOptions {
@@ -37,11 +38,29 @@ export async function refineIssue(
   if (!dependencies.harness.refine) throw new Error("The configured harness does not support issue refinement.");
 
   const policy = compileIssueExecutionPolicy(issue.body, config);
+  const payloadLimits = resolvePayloadLimits(config.payloadLimits);
+  const boundedIssue = boundIssueContract(issue.body, payloadLimits.issueBodyBytes);
+  const prompt = refinementPrompt({
+    issueNumber: issue.number,
+    issueTitle: issue.title,
+    issueBody: boundedIssue.truncated ? boundedIssue.text : issue.body,
+  });
+  const overBudget = checkPromptBudget(prompt, payloadLimits.promptBytes);
+  if (overBudget) {
+    throw new Error(`${overBudget} Narrow the issue scope or split it before refining.`);
+  }
   const result = validateRefinementResult(await dependencies.harness.refine(
     config.repositoryPath,
-    refinementPrompt({ issueNumber: issue.number, issueTitle: issue.title, issueBody: issue.body }),
+    prompt,
     resolveModelProfile("refine", policy, config.modelPolicy)
   ));
+  if (boundedIssue.truncated && result.status === "READY") {
+    throw new Error(
+      `Refinement input exceeded the ${payloadLimits.issueBodyBytes} byte issue budget ` +
+      `(omitted sections: ${boundedIssue.omittedSections.join(", ") || "unknown"}). ` +
+      `A READY proposal from incomplete evidence cannot be trusted: narrow or split the issue and rerun refinement.`,
+    );
+  }
   const weakenings = findWorkflowPolicyWeakenings(issue.body, result.proposedBody);
   if (weakenings.length) {
     throw new Error(`Refinement weakens explicit workflow requirements: ${weakenings.join(", ")}. No preview or GitHub update was performed.`);

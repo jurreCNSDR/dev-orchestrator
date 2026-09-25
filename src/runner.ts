@@ -40,6 +40,15 @@ import { resolveModelProfile } from "./model-policy.js";
 import { runPreflight } from "./preflight.js";
 import { formatRunStatus } from "./status.js";
 import { ActiveRunLock } from "./lock.js";
+import {
+  boundDiff,
+  checkPromptBudget,
+  diffPayloadBlockReason,
+  harnessPayloadBlockReason,
+  issuePayloadBlockReason,
+  resolvePayloadLimits,
+  type PayloadLimits,
+} from "./payloads.js";
 import type {
   ModelRole,
   OwnerDecisionRequest,
@@ -122,6 +131,7 @@ export class WorkflowRunner {
     const policy = compileIssueExecutionPolicy(issue.body, this.config);
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(policy)}`);
     console.log(`GitHub API bounds: ${formatGitHubLimits(this.config.githubLimits)}`);
+    console.log(`Payload bounds: ${formatPayloadLimits(this.payloadLimits())}`);
     const now = new Date().toISOString();
     let state: RunState = {
       schemaVersion: 1,
@@ -146,6 +156,8 @@ export class WorkflowRunner {
       updatedAt: now
     };
     await this.stateStore.save(state);
+
+    if (await this.blockOnOversizedIssue(state, issue)) return;
 
     const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy, pin: basePin(resolved), git: this.git });
     if (!preflight.passed) {
@@ -242,8 +254,16 @@ export class WorkflowRunner {
     };
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(state.policy)}`);
     console.log(`GitHub API bounds: ${formatGitHubLimits(this.config.githubLimits)}`);
+    console.log(`Payload bounds: ${formatPayloadLimits(this.payloadLimits())}`);
     await this.stateStore.save(state);
-    console.log(`Recovered workflow status:\n${formatRunStatus(state)}`);
+    console.log(`Recovered workflow status:\n${formatRunStatus(state, this.payloadLimits().statusBytes)}`);
+
+    // An issue that grew oversized while paused must not resume
+    // write-capable work on a truncated contract.
+    if (issuePayloadBlockReason(issue.body, this.payloadLimits())) {
+      await this.blockOnOversizedIssue(state, issue);
+      return;
+    }
 
     if (state.state === "BLOCKED") {
       if (isAmbiguousWriteBlocker(state)) {
@@ -285,16 +305,28 @@ export class WorkflowRunner {
   }
 
   private async planAndContinue(state: RunState, issue: GitHubIssue, options: RunnerOptions, pin: GitPin): Promise<void> {
+    if (await this.blockOnOversizedIssue(state, issue)) return;
+    const prompt = planPrompt({
+      issueNumber: issue.number,
+      issueTitle: issue.title,
+      issueBody: issue.body,
+      policy: state.policy
+    });
+    const overBudget = checkPromptBudget(prompt, this.payloadLimits().promptBytes);
+    if (overBudget) {
+      await this.block(state, issue, overBudget);
+      return;
+    }
     const plan = await this.harness.plan(
       this.config.repositoryPath,
-      planPrompt({
-        issueNumber: issue.number,
-        issueTitle: issue.title,
-        issueBody: issue.body,
-        policy: state.policy
-      }),
+      prompt,
       this.profile("plan", state)
     );
+    const oversized = harnessPayloadBlockReason(plan, this.payloadLimits());
+    if (oversized) {
+      await this.block(state, issue, oversized);
+      return;
+    }
 
     state = { ...state, plan, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
@@ -435,18 +467,29 @@ export class WorkflowRunner {
       }
 
       state = await this.stateStore.transition(state, "IMPLEMENTING");
+      const implementPromptText = implementPrompt({
+        issueNumber: issue.number,
+        issueTitle: issue.title,
+        issueBody: issue.body,
+        policy: state.policy,
+        plan: state.plan!,
+        ownerDecisions: state.ownerDecisions
+      });
+      const implementOverBudget = checkPromptBudget(implementPromptText, this.payloadLimits().promptBytes);
+      if (implementOverBudget) {
+        await this.block(state, issue, implementOverBudget);
+        return null;
+      }
       const execution = await this.harness.implement(
         cwd,
-        implementPrompt({
-          issueNumber: issue.number,
-          issueTitle: issue.title,
-          issueBody: issue.body,
-          policy: state.policy,
-          plan: state.plan!,
-          ownerDecisions: state.ownerDecisions
-        }),
+        implementPromptText,
         this.profile("implement", state)
       );
+      const executionOversized = harnessPayloadBlockReason(execution, this.payloadLimits());
+      if (executionOversized) {
+        await this.block(state, issue, executionOversized);
+        return null;
+      }
       state = { ...state, execution, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
 
@@ -514,18 +557,29 @@ export class WorkflowRunner {
     const cwd = state.worktreePath!;
 
     state = await this.stateStore.transition(state, "FIXING");
+    const remediationPromptText = remediationPrompt({
+      issueNumber: issue.number,
+      issueTitle: issue.title,
+      issueBody: issue.body,
+      policy: state.policy,
+      ownerDecisions: state.ownerDecisions,
+      findings
+    });
+    const remediationOverBudget = checkPromptBudget(remediationPromptText, this.payloadLimits().promptBytes);
+    if (remediationOverBudget) {
+      await this.block(state, issue, remediationOverBudget);
+      return null;
+    }
     const result = await this.harness.remediate(
       cwd,
-      remediationPrompt({
-        issueNumber: issue.number,
-        issueTitle: issue.title,
-        issueBody: issue.body,
-        policy: state.policy,
-        ownerDecisions: state.ownerDecisions,
-        findings
-      }),
+      remediationPromptText,
       this.profile("remediate", state)
     );
+    const remediationOversized = harnessPayloadBlockReason(result, this.payloadLimits());
+    if (remediationOversized) {
+      await this.block(state, issue, remediationOversized);
+      return null;
+    }
 
     if (result.status === "BLOCKED") {
       await this.block(state, issue, result.summary || result.risks.join("; "));
@@ -589,18 +643,29 @@ export class WorkflowRunner {
         if (existing) continue;
 
         state = await this.stateStore.transition(state, "SPECIAL_VERIFYING");
+        const specialPromptText = specialVerificationPrompt({
+          kind,
+          issueNumber: issue.number,
+          issueTitle: issue.title,
+          issueBody: issue.body,
+          policy: state.policy,
+          plannedVerification: state.plan?.verificationPlan ?? []
+        });
+        const specialOverBudget = checkPromptBudget(specialPromptText, this.payloadLimits().promptBytes);
+        if (specialOverBudget) {
+          await this.block(state, issue, specialOverBudget);
+          return null;
+        }
         const result = await this.harness.verify(
           cwd,
-          specialVerificationPrompt({
-            kind,
-            issueNumber: issue.number,
-            issueTitle: issue.title,
-            issueBody: issue.body,
-            policy: state.policy,
-            plannedVerification: state.plan?.verificationPlan ?? []
-          }),
+          specialPromptText,
           this.profile(modelRoleForVerification(kind), state)
         );
+        const specialOversized = harnessPayloadBlockReason(result, this.payloadLimits());
+        if (specialOversized) {
+          await this.block(state, issue, specialOversized);
+          return null;
+        }
 
         if (!(await this.git.isRepositoryClean(pin))) {
           await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
@@ -673,7 +738,18 @@ export class WorkflowRunner {
     while (true) {
       const cwd = state.worktreePath!;
       const sha = await this.git.headSha(pin);
-      const diff = await diffAgainstBase(pin, this.config.baseBranch);
+      const rawDiff = await diffAgainstBase(pin, this.config.baseBranch);
+      // Fail closed on oversized diffs: an incomplete diff must never yield a
+      // passing review. The file list stays visible so the owner knows what
+      // was omitted and how to narrow or split the work.
+      const changedFiles = await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, sha);
+      const oversizedDiff = diffPayloadBlockReason(rawDiff, changedFiles, this.payloadLimits());
+      if (oversizedDiff) {
+        await this.block(state, issue, oversizedDiff);
+        return null;
+      }
+      const bounded = boundDiff(rawDiff, changedFiles, this.payloadLimits().diffBytes);
+      const diff = bounded.text;
       const actionable: ReviewFinding[] = [];
 
       for (const kind of kinds) {
@@ -683,19 +759,30 @@ export class WorkflowRunner {
         if (existing) continue;
 
         state = await this.stateStore.transition(state, kind === "security" ? "SECURITY_REVIEWING" : "REVIEWING");
+        const reviewPromptText = reviewPrompt({
+          kind,
+          issueNumber: issue.number,
+          issueTitle: issue.title,
+          issueBody: issue.body,
+          policy: state.policy,
+          diff,
+          validation: state.verification?.checks.map((check) => `${check.command}: ${check.passed ? "passed" : "failed"}`) ?? []
+        });
+        const reviewOverBudget = checkPromptBudget(reviewPromptText, this.payloadLimits().promptBytes);
+        if (reviewOverBudget) {
+          await this.block(state, issue, reviewOverBudget);
+          return null;
+        }
         const review = await this.harness.review(
           cwd,
-          reviewPrompt({
-            kind,
-            issueNumber: issue.number,
-            issueTitle: issue.title,
-            issueBody: issue.body,
-            policy: state.policy,
-            diff,
-            validation: state.verification?.checks.map((check) => `${check.command}: ${check.passed ? "passed" : "failed"}`) ?? []
-          }),
+          reviewPromptText,
           this.profile(kind === "security" ? "security-review" : "independent-review", state)
         );
+        const reviewOversized = harnessPayloadBlockReason(review, this.payloadLimits());
+        if (reviewOversized) {
+          await this.block(state, issue, reviewOversized);
+          return null;
+        }
 
         if (!(await this.git.isRepositoryClean(pin))) {
           await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
@@ -1020,6 +1107,22 @@ export class WorkflowRunner {
     return resolveModelProfile(role, state.policy, this.config.modelPolicy);
   }
 
+  private payloadLimits(): PayloadLimits {
+    return resolvePayloadLimits(this.config.payloadLimits);
+  }
+
+  /**
+   * Fail closed on oversized issue contracts. Policy parsing uses the complete
+   * body, but no harness call or passing gate may proceed on a truncated
+   * contract. Returns the blocked state after recording the handoff.
+   */
+  private async blockOnOversizedIssue(state: RunState, issue: GitHubIssue): Promise<RunState | null> {
+    const reason = issuePayloadBlockReason(issue.body, this.payloadLimits());
+    if (!reason) return null;
+    await this.block(state, issue, reason);
+    return (await this.stateStore.load()) ?? state;
+  }
+
   private async withLock<T>(work: () => Promise<T>): Promise<T> {
     assertSupportedPlatform();
     const lock = new ActiveRunLock(this.stateStore.lockPath);
@@ -1074,6 +1177,10 @@ const defaultCommandLimits = { timeoutMs: 120_000, maxOutputBytes: 256 * 1024 };
 function formatGitHubLimits(limits?: { perPage: number; maxPages: number; maxRetries: number; baseDelayMs: number }): string {
   const resolved = { ...DEFAULT_GITHUB_LIMITS, ...limits };
   return `${resolved.maxPages} pages x ${resolved.perPage} items, ${resolved.maxRetries} retries`;
+}
+
+function formatPayloadLimits(limits: PayloadLimits): string {
+  return `issue ${limits.issueBodyBytes}B, diff ${limits.diffBytes}B, prompt ${limits.promptBytes}B, finding ${limits.findingBytes}B, decision ${limits.decisionBytes}B, status ${limits.statusBytes}B, history ${limits.publicHistoryBytes}B`;
 }
 
 function branchName(issueNumber: number, title: string): string {

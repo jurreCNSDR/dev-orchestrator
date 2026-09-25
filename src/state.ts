@@ -143,6 +143,12 @@ function truncateEvidence(state: RunState): RunState {
   result.issueTitle = cut(result.issueTitle);
   if (result.blockedReason) result.blockedReason = cut(result.blockedReason);
   if (result.lastGitHubFailure) result.lastGitHubFailure = cut(result.lastGitHubFailure);
+  if (result.plan) {
+    result.plan.plan = result.plan.plan.map((item) => cut(item));
+    result.plan.affectedAreas = result.plan.affectedAreas.map((item) => cut(item));
+    result.plan.risks = result.plan.risks.map((item) => cut(item));
+    result.plan.verificationPlan = result.plan.verificationPlan.map((item) => cut(item));
+  }
   if (result.execution) {
     result.execution.summary = cut(result.execution.summary);
     result.execution.validation = result.execution.validation.map((item) => cut(item));

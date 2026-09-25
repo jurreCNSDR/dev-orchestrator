@@ -12,7 +12,8 @@
     "lint": "eslint .",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "bench:payloads": "tsx scripts/bench-payloads.ts"
   },
   "dependencies": {
     "@octokit/rest": "^21.1.1",

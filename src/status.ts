@@ -1,10 +1,13 @@
 import type { ReviewFinding, RunState } from "./types.js";
+import { DEFAULT_PAYLOAD_LIMITS, boundStatusOutput, utf8Bytes } from "./payloads.js";
 
 /**
  * Formats persisted workflow state for an operator. This deliberately reads
  * only RunState so status output remains deterministic and side-effect free.
+ * Output is bounded so repeated remediation/review cycles cannot grow it
+ * without limit; omission is marked explicitly.
  */
-export function formatRunStatus(state: RunState): string {
+export function formatRunStatus(state: RunState, maxBytes: number = DEFAULT_PAYLOAD_LIMITS.statusBytes): string {
   const lines = [
     `Issue #${state.issueNumber} — ${state.issueTitle}`,
     `State: ${state.state}`,
@@ -23,17 +26,19 @@ export function formatRunStatus(state: RunState): string {
     `Reviews: ${reviewSummary(state)}`,
     `Retries/remediation: ${state.reviewCycle} review, ${state.verificationRemediationCycle} verification`,
     `Owner decision: ${decisionSummary(state)}`,
-    `Blocker: ${state.blockedReason ?? "none"}`,
-    `Last GitHub failure: ${state.lastGitHubFailure ?? "none"}`,
+    `Blocker: ${compact(state.blockedReason ?? "none", 500)}`,
+    `Last GitHub failure: ${compact(state.lastGitHubFailure ?? "none", 500)}`,
     `Pull request: ${state.pullRequest ? `#${state.pullRequest.number} ${state.pullRequest.url}` : "not published"}`,
     `Recommended next action: ${nextAction(state)}`
   ];
 
   if (state.state === "BLOCKED") {
-    lines.splice(lines.length - 1, 0, "", "Blocked handoff:", `- blocker: ${state.blockedReason ?? "unspecified"}`, `- completed evidence: ${completedEvidence(state)}`, `- failed attempt details: ${failedAttemptDetails(state)}`, `- retry history: ${retryHistory(state)}`);
+    lines.splice(lines.length - 1, 0, "", "Blocked handoff:", `- blocker: ${compact(state.blockedReason ?? "unspecified", 500)}`, `- completed evidence: ${completedEvidence(state)}`, `- failed attempt details: ${failedAttemptDetails(state)}`, `- retry history: ${retryHistory(state)}`);
   }
 
-  return lines.join("\n");
+  const output = lines.join("\n");
+  if (utf8Bytes(output) <= maxBytes) return output;
+  return boundStatusOutput(output, maxBytes).text;
 }
 
 function checkpoint(state: RunState): string {
@@ -78,15 +83,26 @@ function completedEvidence(state: RunState): string {
 function failedAttemptDetails(state: RunState): string {
   const details: string[] = [];
   if (state.blockedReason?.match(/uncommitted changes|partial write|ambiguous/i)) {
-    details.push(`interrupted/ambiguous partial writes from write-capable execution: ${state.blockedReason}`);
+    details.push(`interrupted/ambiguous partial writes from write-capable execution: ${compact(state.blockedReason, 500)}`);
   }
   if (state.execution && state.execution.status !== "COMPLETED") {
-    details.push(`${state.execution.status}: ${state.execution.summary || "no summary"}${state.execution.risks.length ? `; risks: ${state.execution.risks.join("; ")}` : ""}`);
+    const risks = state.execution.risks.slice(0, 3).map((risk) => compact(risk, 200)).join("; ");
+    details.push(`${state.execution.status}: ${compact(state.execution.summary, 500)}${risks ? `; risks: ${risks}` : ""}${state.execution.risks.length > 3 ? ` (and ${state.execution.risks.length - 3} more risk(s) omitted)` : ""}`);
   }
+  // Bound across repeated cycles: summarize counts and keep only the most
+  // recent failures. Omission is explicit so status cannot grow without limit.
   const failedChecks = state.verification?.checks.filter((check) => !check.passed) ?? [];
-  details.push(...failedChecks.map((check) => `verification ${check.command}: ${check.failure ?? "failed"} — ${compact(check.output)}`));
-  details.push(...state.reviews.filter((record) => record.result.verdict === "FAIL").flatMap((record) => record.result.findings.filter(actionable).map((finding) => `review ${record.kind}: ${finding.title} — ${compact(finding.evidence)}`)));
-  details.push(...state.specialVerifications.filter((record) => !record.result.passed).flatMap((record) => record.result.findings.filter(actionable).map((finding) => `${record.result.kind}: ${finding.title} — ${compact(finding.evidence)}`)));
+  const recentChecks = failedChecks.slice(-3);
+  details.push(...recentChecks.map((check) => `verification ${check.command}: ${check.failure ?? "failed"} — ${compact(check.output)}`));
+  if (failedChecks.length > recentChecks.length) {
+    details.push(`${failedChecks.length - recentChecks.length} earlier failed check(s) omitted`);
+  }
+  const failedReviews = state.reviews.filter((record) => record.result.verdict === "FAIL").slice(-2);
+  details.push(...failedReviews.flatMap((record) => record.result.findings.filter(actionable).slice(0, 3).map((finding) => `review ${record.kind}: ${compact(finding.title)} — ${compact(finding.evidence)}`)));
+  const failedSpecial = state.specialVerifications.filter((record) => !record.result.passed).slice(-2);
+  details.push(...failedSpecial.flatMap((record) => record.result.findings.filter(actionable).slice(0, 3).map((finding) => `${record.result.kind}: ${compact(finding.title)} — ${compact(finding.evidence)}`)));
+  const omittedReviews = state.reviews.filter((record) => record.result.verdict === "FAIL").length - failedReviews.length;
+  if (omittedReviews > 0) details.push(`${omittedReviews} earlier failed review(s) omitted`);
   return details.length ? details.join(" | ") : "no structured failed attempt recorded";
 }
 
@@ -108,6 +124,6 @@ function actionable(finding: ReviewFinding): boolean {
   return finding.severity !== "FOLLOW_UP";
 }
 
-function compact(value: string): string {
-  return value.replace(/\s+/g, " ").trim().slice(0, 300) || "no details";
+function compact(value: string, maxChars = 300): string {
+  return value.replace(/\s+/g, " ").trim().slice(0, maxChars) || "no details";
 }
