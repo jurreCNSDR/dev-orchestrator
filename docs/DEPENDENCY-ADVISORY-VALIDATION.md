@@ -299,8 +299,8 @@ procedural deviation: non-clean start)
   `vitest run` one-shot with no exposed dev server. It is **unresolved**:
   no backport exists for the pinned 3.x line and the fix requires vitest
   >= 4.1.11. Upgrading is out of scope for #15.
-- Required before v0.0.1 sign-off: explicit owner acceptance of this
-  moderate dev-only finding with rationale in the release record, or
-  remediation followed by fresh scans. A follow-up issue evaluating the
-  vitest 4 upgrade may accompany that acceptance but does not substitute
-  for it. Re-run both scans if the release candidate lockfile changes.
+- Owner acceptance (2026-09-25, owner decision): the residual moderate
+  dev-only GHSA-82fw-gwwq-j7x9 risk is accepted for v0.0.1. Rationale:
+  dev-only test tooling, not shipped; no reachable dev server in this
+  repository's usage; upgrade deferred. Re-run both scans if the release
+  candidate lockfile changes.
