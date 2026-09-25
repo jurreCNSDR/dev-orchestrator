@@ -500,6 +500,46 @@ describe("harness output parsing boundary", () => {
   });
 });
 
+describe("review diff capture boundary", () => {
+  it("overflows at the Git boundary without materializing large diffs", async () => {
+    const { diffAgainstBase, GitDiffOverflowError } = await import("../src/git.js");
+    const root = await mkdtemp(join(tmpdir(), "payload-diff-"));
+    payloadRoots.push(root);
+    const repositoryPath = join(root, "repo");
+    const remotePath = join(root, "origin.git");
+    await mkdir(repositoryPath, { recursive: true });
+    await execa("git", ["init", "--bare", remotePath], { cwd: root });
+    await execa("git", ["init", "-b", "main"], { cwd: repositoryPath });
+    await execa("git", ["config", "user.email", "payload@example.test"], { cwd: repositoryPath });
+    await execa("git", ["config", "user.name", "Payload Test"], { cwd: repositoryPath });
+    await writeFile(join(repositoryPath, "base.txt"), "base\n", "utf8");
+    await execa("git", ["add", "-A"], { cwd: repositoryPath });
+    await execa("git", ["commit", "-m", "base"], { cwd: repositoryPath });
+    await execa("git", ["remote", "add", "origin", remotePath], { cwd: repositoryPath });
+    await execa("git", ["push", "-u", "origin", "main"], { cwd: repositoryPath });
+    // 64 KiB generated change with an 8 KiB capture budget.
+    await writeFile(join(repositoryPath, "large.txt"), "x".repeat(64 * 1024), "utf8");
+    await execa("git", ["add", "-A"], { cwd: repositoryPath });
+    await execa("git", ["commit", "-m", "large"], { cwd: repositoryPath });
+    const pin = { worktree: repositoryPath, gitDir: join(repositoryPath, ".git") };
+    const failure = await diffAgainstBase(pin, "main", 8 * 1024).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(GitDiffOverflowError);
+    // Overflow carries the budget only, never diff content.
+    expect((failure as Error).message).toContain("8");
+    expect((failure as Error).message.length).toBeLessThan(1000);
+    expect((failure as Error).message).not.toContain("x".repeat(100));
+    // Small diffs under the same boundary still return content.
+    await writeFile(join(repositoryPath, "small.txt"), "small\n", "utf8");
+    await execa("git", ["add", "-A"], { cwd: repositoryPath });
+    await execa("git", ["commit", "-m", "small"], { cwd: repositoryPath });
+    const small = await diffAgainstBase(pin, "main", 1024 * 1024);
+    expect(small).toContain("small.txt");
+  });
+});
+
 const payloadRoots: string[] = [];
 afterEach(async () => {
   await Promise.all(payloadRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -719,16 +759,17 @@ describe("workflow payload gates", () => {
       );
       const github = new PayloadFakeGitHub(fixture.issue);
       // Verification source needs a verification failure to schedule; force it
-      // via a failing validation command instead of review defects.
+      // via failing argv validation (string form would quote the -e script
+      // into a harmless string literal and pass).
       if (source === "verification") {
-        fixture.config.validation = ["node -e \"process.exit(1)\""];
+        fixture.config.validation = [["node", "-e", "process.exit(1)"]];
       }
       const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
       await runner.runNext();
       const state = await stateStore.load();
       // First attempt ran (or was admitted) rather than being rejected by a
       // premature >= check.
-      expect(harness.calls).toContain(source === "review" ? "remediate" : "implement");
+      expect(harness.calls).toContain("remediate");
       expect(state).toBeDefined();
     }
   });
@@ -814,6 +855,56 @@ describe("workflow payload gates", () => {
     expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(2);
     expect(done?.state).toBe("READY_TO_MERGE");
     expect(github.createdPullRequests).toHaveLength(1);
+  });
+
+  it("preserves owner-decision admission when the answer arrives on a later resume", async () => {
+    const fixture = await createPayloadFixture({ maxReviewCycles: 1 });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ reviewDefectFirst: true, remediateNeedsOwnerOnce: true });
+    const github = new PayloadDecisionGitHub(fixture.issue, "Yes, proceed");
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    // First attempt pauses for an owner answer that does NOT arrive during
+    // this run.
+    await runner.runNext();
+    const paused = await stateStore.load();
+    expect(paused?.state).toBe("WAITING_FOR_OWNER");
+    expect(paused?.pendingRemediationFindings).toHaveLength(1);
+    expect(paused?.reviewCycle).toBe(1);
+    expect(paused?.pendingRemediationOwnerContinuation).toBe(true);
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(1);
+
+    // The answer arrives later: resume must continue the admitted attempt
+    // instead of rejecting 1>=1 as an exhausted retry.
+    await runner.resume({ watch: true, pollSeconds: 0 });
+    const done = await stateStore.load();
+    expect(harness.calls.filter((call) => call === "remediate")).toHaveLength(2);
+    expect(done?.state).toBe("READY_TO_MERGE");
+    expect(done?.pendingRemediationOwnerContinuation).toBeUndefined();
+    expect(github.createdPullRequests).toHaveLength(1);
+  });
+
+  it("preserves verification owner-decision admission on a later resume", async () => {
+    const fixture = await createPayloadFixture({ maxVerificationRemediations: 1 });
+    // Argv form: the string form would quote the -e script into a harmless
+    // string literal that exits 0.
+    fixture.config.validation = [["node", "-e", "process.exit(1)"]];
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new PayloadFakeHarness({ remediateNeedsOwnerOnce: true });
+    const github = new PayloadDecisionGitHub(fixture.issue, "Yes, proceed");
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    const paused = await stateStore.load();
+    expect(paused?.state).toBe("WAITING_FOR_OWNER");
+    expect(paused?.pendingRemediationSource).toBe("verification");
+    expect(paused?.verificationRemediationCycle).toBe(1);
+    expect(paused?.pendingRemediationOwnerContinuation).toBe(true);
+
+    await runner.resume({ watch: true, pollSeconds: 0 });
+    // Continuation ran (verification remediation completed at least once
+    // more); it must not have been rejected as exhausted before running.
+    expect(harness.calls.filter((call) => call === "remediate").length).toBeGreaterThanOrEqual(2);
   });
 });
 

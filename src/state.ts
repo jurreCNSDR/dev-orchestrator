@@ -58,6 +58,7 @@ const stateSchema = z.object({
   pendingDecisionComment: z.object({ id: z.number().int().positive().safe(), createdAt: timestamp }).strict().optional(),
   lastGitHubFailure: text.optional(),
   pendingRemediationFindings: findings.optional(), pendingRemediationSource: z.enum(["verification", "review"]).optional(),
+  pendingRemediationOwnerContinuation: z.boolean().optional(),
   rejectedWrite: z.object({
     stage: z.enum(["implementation", "remediation"]),
     headBefore: sha.nullable(),
@@ -70,6 +71,7 @@ const stateSchema = z.object({
   if (state.state === "WAITING_FOR_OWNER" && !state.pendingDecision) fail("WAITING_FOR_OWNER requires a pending decision");
   if (state.state === "BLOCKED" && !state.blockedReason) fail("BLOCKED requires a recovery reason");
   if (state.pendingRemediationFindings?.length && !state.pendingRemediationSource) fail("Remediation findings require a source");
+  if (state.pendingRemediationOwnerContinuation && !state.pendingRemediationFindings?.length) fail("Owner continuation requires pending remediation findings");
   if (!["FINALIZING", "READY_TO_MERGE", "COMPLETED"].includes(state.state)) return;
   if (state.rejectedWrite) fail("Unresolved rejected write must be recovered before publication");
   if (!state.worktreePath || !state.baseSha || !state.implementationSha || !state.plan || state.execution?.status !== "COMPLETED") fail("Publication requires worktree, SHAs, plan and completed execution");

@@ -575,7 +575,10 @@ output holds its exact ceiling including tiny budgets. The external GitHub
 blocker comment is capped independently (8 KiB) below the durable copy.
 
 Oversized issue contracts and diffs block with an actionable narrow-or-split
-handoff before any harness call or passing gate; oversized assembled prompts
+handoff before any harness call or passing gate; the review full-diff read is
+capture-bounded at the Git boundary (`diffBytes`), and capture overflow maps
+to the same narrow-or-split blocker with the capped file list and no verdict,
+without materializing the full diff or retaining its bytes in the error. Oversized assembled prompts
 block for the same reason. Oversized harness decisions/findings are rejected
 before they can become accepted evidence. Malformed harness JSON becomes a
 parse rejection through the same handler; missing/unreadable output files are
@@ -594,7 +597,12 @@ as an owner-accepted compatibility exception. Rejected remediation attempts
 retain double-charge accounting (scheduling plus rejection increments);
 `completePendingRemediation` enforces admission with a fresh-vs-resumed
 distinction so the first freshly scheduled attempt may run at the budget
-while resumed retries use `>=` exhaustion without invoking workers.
+while resumed retries use `>=` exhaustion without invoking workers. A durable
+one-shot owner-continuation token (`pendingRemediationOwnerContinuation`)
+preserves that admission when a `NEEDS_OWNER` answer arrives on a later
+resume; it is consumed before the next harness call, never set at scheduling
+time, and cleared with pending findings, so interrupted reservations still
+block once exhausted and later rejected retries still enforce `>=`.
 Status output keeps only recent failures plus explicit omission counts within
 its byte ceiling. Changelog bodies use the configured public-history budget
 with an assembled-record cap. PR bodies apply an independent conservative

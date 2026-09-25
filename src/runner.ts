@@ -9,6 +9,7 @@ import { StateStore } from "./state.js";
 import {
   createIssueWorktree,
   diffAgainstBase,
+  GitDiffOverflowError,
   productionGitOperations,
   removeCreatedWorktree,
   type GitOperations
@@ -44,6 +45,7 @@ import {
   boundBlockerForGitHub,
   boundDiff,
   checkPromptBudget,
+  diffOverflowBlockReason,
   diffPayloadBlockReason,
   harnessPayloadBlockReason,
   issuePayloadBlockReason,
@@ -251,7 +253,8 @@ export class WorkflowRunner {
         specialVerifications: [],
         reviewedSha: undefined,
         pendingRemediationFindings: undefined,
-        pendingRemediationSource: undefined
+        pendingRemediationSource: undefined,
+        pendingRemediationOwnerContinuation: undefined
       } : {}),
       updatedAt: new Date().toISOString()
     };
@@ -411,7 +414,11 @@ export class WorkflowRunner {
     }
 
     if (state.pendingRemediationFindings?.length) {
-      const remediated = await this.completePendingRemediation(state, issue, options);
+      // A durable owner continuation carries the admission of its paused
+      // attempt across the WAITING_FOR_OWNER gate; otherwise this is a
+      // resumed retry subject to >= exhaustion.
+      const continuation = state.pendingRemediationOwnerContinuation === true;
+      const remediated = await this.completePendingRemediation(state, issue, options, continuation ? { freshlyScheduled: true } : undefined);
       if (!remediated) return;
       state = remediated;
     }
@@ -637,20 +644,24 @@ export class WorkflowRunner {
     // call with freshlyScheduled=true, which may run when its counter equals
     // the maximum (0→1 with max 1 is the first budgeted attempt). Resumed
     // retries (continueWorkflow/resume) use >= exhaustion so repeated
-    // rejected resumes cannot incur unlimited worker cost. Both existing
-    // scheduling and rejection increments are retained (double-charge is
-    // conservative); this gate only enforces the bound.
+    // rejected resumes cannot incur unlimited worker cost. A durable owner
+    // continuation token grants one continuation of the same attempt when a
+    // NEEDS_OWNER answer arrives on a later resume; it is consumed before the
+    // next harness call so later rejected retries still enforce >=. Both
+    // existing scheduling and rejection increments are retained (double-charge
+    // is conservative); this gate only enforces the bound.
+    const effectiveFresh = admission.freshlyScheduled || state.pendingRemediationOwnerContinuation === true;
     const source = state.pendingRemediationSource;
     if (source === "review") {
       const max = this.config.maxReviewCycles ?? 2;
-      if (admission.freshlyScheduled ? state.reviewCycle > max : state.reviewCycle >= max) {
-        await this.block(state, issue, `Required review still has ${findings.length} actionable finding(s) after the review remediation budget was exhausted.`);
+      if (effectiveFresh ? state.reviewCycle > max : state.reviewCycle >= max) {
+        await this.block({ ...state, pendingRemediationOwnerContinuation: undefined }, issue, `Required review still has ${findings.length} actionable finding(s) after the review remediation budget was exhausted.`);
         return null;
       }
     } else if (source === "verification") {
       const max = this.config.maxVerificationRemediations ?? 1;
-      if (admission.freshlyScheduled ? state.verificationRemediationCycle > max : state.verificationRemediationCycle >= max) {
-        await this.block(state, issue, `Required verification still has ${findings.length} actionable finding(s) after the verification remediation budget was exhausted.`);
+      if (effectiveFresh ? state.verificationRemediationCycle > max : state.verificationRemediationCycle >= max) {
+        await this.block({ ...state, pendingRemediationOwnerContinuation: undefined }, issue, `Required verification still has ${findings.length} actionable finding(s) after the verification remediation budget was exhausted.`);
         return null;
       }
     }
@@ -661,7 +672,10 @@ export class WorkflowRunner {
     if (!admitted) return null;
     const remediateHeadBefore = await this.git.headSha(worktreePin(admitted));
 
-    state = await this.stateStore.transition(state, "FIXING");
+    // Consume a durable owner continuation (if any) atomically with the FIXING
+    // transition: the next harness call belongs to the admitted attempt, and
+    // any later rejected retry must face the resumed >= gate.
+    state = await this.stateStore.transition({ ...state, pendingRemediationOwnerContinuation: undefined }, "FIXING");
     const remediationPromptText = remediationPrompt({
       issueNumber: issue.number,
       issueTitle: issue.title,
@@ -713,7 +727,15 @@ export class WorkflowRunner {
     }
     if (result.status === "NEEDS_OWNER") {
       const gated = await this.requestOwnerDecision(state, issue, result.decision!, options);
-      if (!gated) return null;
+      if (!gated) {
+        // Pause for an answer arriving on a later resume: persist a one-shot
+        // continuation of this admitted attempt. Reload the WAITING_FOR_OWNER
+        // checkpoint first: requestOwnerDecision already saved it and the
+        // in-memory FIXING state is stale. Never set at scheduling time.
+        const paused = (await this.stateStore.load()) ?? state;
+        await this.stateStore.save({ ...paused, pendingRemediationOwnerContinuation: true, updatedAt: new Date().toISOString() });
+        return null;
+      }
       // Owner-decision continuation belongs to the already-admitted attempt;
       // propagate the admission flag so a budgeted NEEDS_OWNER flow is not
       // rejected as an exhausted retry.
@@ -738,6 +760,7 @@ export class WorkflowRunner {
       verificationSha: sha,
       pendingRemediationFindings: undefined,
       pendingRemediationSource: undefined,
+      pendingRemediationOwnerContinuation: undefined,
       updatedAt: new Date().toISOString()
     };
     await this.stateStore.save(state);
@@ -889,11 +912,23 @@ export class WorkflowRunner {
     while (true) {
       const cwd = state.worktreePath!;
       const sha = await this.git.headSha(pin);
-      const rawDiff = await diffAgainstBase(pin, this.config.baseBranch);
+      // Filename listing is cheap; the full diff is capture-bounded at the
+      // Git boundary so a large generated change blocks without first
+      // materializing up to the process default in memory.
+      const changedFiles = await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, sha);
+      let rawDiff: string;
+      try {
+        rawDiff = await diffAgainstBase(pin, this.config.baseBranch, this.payloadLimits().diffBytes);
+      } catch (error) {
+        if (error instanceof GitDiffOverflowError) {
+          await this.block(state, issue, diffOverflowBlockReason(changedFiles, this.payloadLimits()));
+          return null;
+        }
+        throw error;
+      }
       // Fail closed on oversized diffs: an incomplete diff must never yield a
       // passing review. The file list stays visible so the owner knows what
       // was omitted and how to narrow or split the work.
-      const changedFiles = await this.git.changedFilesBetween(pin, `origin/${this.config.baseBranch}`, sha);
       const oversizedDiff = diffPayloadBlockReason(rawDiff, changedFiles, this.payloadLimits());
       if (oversizedDiff) {
         await this.block(state, issue, oversizedDiff);

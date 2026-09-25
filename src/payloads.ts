@@ -366,6 +366,19 @@ export function diffPayloadBlockReason(
   );
 }
 
+/**
+ * Blocker for a diff that overflowed its capture budget: the full bytes were
+ * never materialized, so the reason carries only the budget, the file count,
+ * and the capped file list — never diff content.
+ */
+export function diffOverflowBlockReason(changedFiles: string[], limits: PayloadLimits): string {
+  return (
+    `Implementation diff exceeds the ${limits.diffBytes} byte review budget across ${changedFiles.length} file(s) during capture. ` +
+    `Files: ${formatCappedNameList(changedFiles)}` +
+    `. Narrow the implementation scope or split the issue before review. No review verdict was recorded.`
+  );
+}
+
 function oversizedStrings(values: string[], maxBytes: number): string[] {
   return values.filter((value) => utf8Bytes(value) > maxBytes);
 }

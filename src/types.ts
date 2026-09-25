@@ -233,6 +233,17 @@ export interface RunState {
   pendingRemediationFindings?: ReviewFinding[];
   pendingRemediationSource?: "verification" | "review";
   /**
+   * Durable owner-continuation token for remediation NEEDS_OWNER pauses.
+   * Set only when an already-admitted remediation attempt pauses for an
+   * owner answer that arrives on a later resume (not during watch). Grants
+   * one continuation of that same attempt even when the charged counter
+   * equals the budget. Consumed before the next harness call; rejected or
+   * budget-blocked retries after consumption enforce the normal >= gate.
+   * Never set at scheduling time, so interrupted (never-ran) reservations
+   * keep blocking once exhausted.
+   */
+  pendingRemediationOwnerContinuation?: boolean;
+  /**
    * Durable SHA boundary for a rejected write-capable harness result.
    * Persisted when implementation/remediation produced no trustworthy
    * structured output but left the worktree changed (dirty files or a new
