@@ -104,8 +104,8 @@ Commands:
   pnpm dev -- run <issue> [--watch] [--config workflow.yml]
   pnpm dev -- run --backlog [--watch] [--config workflow.yml]
   pnpm dev -- run [--watch] [--config workflow.yml]  (backwards-compatible backlog alias)
-   pnpm dev -- resume [--watch] [--config workflow.yml] [--corrected-summary "..."]
-   pnpm dev -- status [--json]
+  pnpm dev -- resume [--watch] [--config workflow.yml] [--corrected-summary "..."]
+  pnpm dev -- status [--json]
   pnpm dev -- recover-lock --confirm [--config workflow.yml]  (explicit stale-lock recovery)
   pnpm dev -- policy <issue> [--config workflow.yml]
 

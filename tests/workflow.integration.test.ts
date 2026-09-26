@@ -530,6 +530,12 @@ describe("workflow integration", () => {
     expect(formatRunStatus(blocked!)).toContain("--corrected-summary");
     expect(github.createdPullRequests).toHaveLength(0);
 
+    // A bare retry stays blocked instead of throwing or leaving
+    // FINALIZING without a blocker.
+    await runner.resume();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect((await stateStore.load())?.blockedReason).toContain("forbidden internal attribution");
+
     fixture.issue.title = "Clean product outcome";
     const callsBefore = harness.calls.length;
     await runner.resume();
@@ -541,11 +547,12 @@ describe("workflow integration", () => {
     expect(github.createdPullRequests).toHaveLength(1);
   });
 
-  it("blocks a missing backlog row with the row named", async () => {
+  it("blocks a missing backlog row and recovers after the row is restored", async () => {
     const fixture = await createFixture({ backlog: "# Backlog\n\n- [ ] #99 — Other\n" });
     const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
     const github = new FakeGitHub(fixture.issue);
-    const runner = new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore });
+    const harness = new FakeHarness();
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
 
     await runner.runIssue(42);
     const blocked = await stateStore.load();
@@ -553,6 +560,60 @@ describe("workflow integration", () => {
     expect(blocked?.blockedReason).toContain("Backlog row for #42 not found");
     expect(formatRunStatus(blocked!)).toContain("backlog row");
     expect(github.createdPullRequests).toHaveLength(0);
+
+    // A bare retry stays blocked instead of throwing or leaving
+    // FINALIZING without a blocker.
+    await runner.resume();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect((await stateStore.load())?.blockedReason).toContain("Backlog row for #42 not found");
+
+    // Restore the row where finalization reads it (the issue worktree),
+    // then resume to the same reviewed SHA with no new harness calls.
+    const worktreeBacklog = join(blocked!.worktreePath!, "docs", "BACKLOG.md");
+    await writeFile(worktreeBacklog, `${await readFile(worktreeBacklog, "utf8")}- [ ] #42 — Integration fixture\n`, "utf8");
+    const callsBefore = harness.calls.length;
+    await runner.resume();
+
+    const recovered = await stateStore.load();
+    expect(recovered?.state).toBe("READY_TO_MERGE");
+    expect(recovered?.reviewedSha).toBe(blocked?.reviewedSha);
+    expect(harness.calls).toHaveLength(callsBefore);
+    expect(github.createdPullRequests).toHaveLength(1);
+    expect(await readFile(join(recovered!.worktreePath!, "docs", "BACKLOG.md"), "utf8")).toContain(
+      "- [x] #42 — Integration fixture"
+    );
+  });
+
+  it("blocks a record-content failure during record application and recovers on resume", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const harness = new FakeHarness();
+    let failOnce = true;
+    const applyRecords: typeof applyFinalizationRecords = async (records) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("Public history contains forbidden internal attribution (harness/model/agent attribution). Rewrite the completion text in product/implementation terms.");
+      }
+      return applyFinalizationRecords(records);
+    };
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore, applyRecords }).runNext();
+
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.blockedReason).toContain("forbidden internal attribution");
+    expect(blocked?.finalSha).toBeUndefined();
+    expect(formatRunStatus(blocked!)).toContain("--corrected-summary");
+    expect(github.createdPullRequests).toHaveLength(0);
+
+    const callsBefore = harness.calls.length;
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore }).resume();
+
+    const recovered = await stateStore.load();
+    expect(recovered?.state).toBe("READY_TO_MERGE");
+    expect(recovered?.reviewedSha).toBe(blocked?.reviewedSha);
+    expect(harness.calls).toHaveLength(callsBefore);
+    expect(github.createdPullRequests).toHaveLength(1);
   });
 });
 
