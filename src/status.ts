@@ -113,7 +113,16 @@ function retryHistory(state: RunState): string {
 function nextAction(state: RunState): string {
   if (state.state === "READY_TO_MERGE") return "Inspect the PR and merge it as the owner.";
   if (state.state === "WAITING_FOR_OWNER") return "Answer the pending decision on GitHub, then run resume.";
-  if (state.state === "BLOCKED") return "Resolve the blocker or decide how to proceed, then run resume.";
+  if (state.state === "BLOCKED") {
+    const reason = state.blockedReason ?? "";
+    if (/forbidden internal attribution/i.test(reason)) {
+      return "Rename the issue to remove attribution, or re-run resume with --corrected-summary \"...\" rewritten in product/implementation terms, then run resume.";
+    }
+    if (/backlog row for #\d+ not found/i.test(reason)) {
+      return "Restore the missing \"- [ ] #N — ...\" backlog row, then run resume.";
+    }
+    return "Resolve the blocker or decide how to proceed, then run resume.";
+  }
   if (state.state === "IMPLEMENTING" && !state.execution) return "Inspect the worktree for ambiguous partial writes; do not assume implementation completed.";
   if (["VERIFYING", "SPECIAL_VERIFYING", "REVIEWING", "SECURITY_REVIEWING", "FINAL_VERIFY", "FINALIZING"].includes(state.state)) return "Run resume to continue from the persisted checkpoint.";
   if (state.state === "PLANNING") return "Run resume to continue planning.";

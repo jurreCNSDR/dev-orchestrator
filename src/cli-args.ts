@@ -1,7 +1,7 @@
 export function parseRunArguments(args: string[]): number | undefined {
   const positional = args.filter((arg, index) => {
-    if (arg === "--backlog" || arg === "--watch" || arg === "--poll-seconds" || arg === "--config") return false;
-    if (index > 0 && (args[index - 1] === "--poll-seconds" || args[index - 1] === "--config")) return false;
+    if (arg === "--backlog" || arg === "--watch" || arg === "--poll-seconds" || arg === "--config" || arg === "--corrected-summary") return false;
+    if (index > 0 && (args[index - 1] === "--poll-seconds" || args[index - 1] === "--config" || args[index - 1] === "--corrected-summary")) return false;
     return true;
   });
 
@@ -37,4 +37,18 @@ export function parseRefineArguments(args: string[]): number {
   const issueNumber = Number(positional[0]);
   if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error("Issue number must be a positive decimal integer.");
   return issueNumber;
+}
+
+/**
+ * Extract the owner-supplied public-history correction for issue #24.
+ * Returns undefined when the flag is absent. Throws locally on a
+ * missing value so a truncated invocation cannot silently resume
+ * without the intended correction.
+ */
+export function parseCorrectedSummary(args: string[]): string | undefined {
+  const index = args.indexOf("--corrected-summary");
+  if (index < 0) return undefined;
+  const value = args[index + 1];
+  if (!value || value.startsWith("--")) throw new Error("--corrected-summary requires a value.");
+  return value;
 }

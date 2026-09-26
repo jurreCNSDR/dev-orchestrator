@@ -4,6 +4,7 @@ import { formatResolvedPaths, normalizeConfigPaths, resolveRepositoryPaths, reso
 import { WorkflowRunner } from "./runner.js";
 import { StateStore } from "./state.js";
 import { parseRunArguments } from "./cli-args.js";
+import { parseCorrectedSummary } from "./cli-args.js";
 import { parseRefineArguments } from "./cli-args.js";
 import { GitHubClient } from "./github.js";
 import { CodexCliHarness } from "./harness.js";
@@ -85,12 +86,14 @@ async function main(): Promise<void> {
     if (!Number.isFinite(pollSeconds) || pollSeconds < 5) {
       throw new Error("--poll-seconds must be at least 5.");
     }
+    const correctedSummary = parseCorrectedSummary(args);
 
     if (command === "run") {
+      if (correctedSummary !== undefined) throw new Error("--corrected-summary can only be used with resume.");
       if (runTarget === undefined) await runner.runNext({ watch, pollSeconds });
       else await runner.runIssue(runTarget, { watch, pollSeconds });
     }
-    else await runner.resume({ watch, pollSeconds });
+    else await runner.resume({ watch, pollSeconds, correctedSummary });
     return;
   }
 
@@ -101,8 +104,8 @@ Commands:
   pnpm dev -- run <issue> [--watch] [--config workflow.yml]
   pnpm dev -- run --backlog [--watch] [--config workflow.yml]
   pnpm dev -- run [--watch] [--config workflow.yml]  (backwards-compatible backlog alias)
-  pnpm dev -- resume [--watch] [--config workflow.yml]
-  pnpm dev -- status [--json]
+   pnpm dev -- resume [--watch] [--config workflow.yml] [--corrected-summary "..."]
+   pnpm dev -- status [--json]
   pnpm dev -- recover-lock --confirm [--config workflow.yml]  (explicit stale-lock recovery)
   pnpm dev -- policy <issue> [--config workflow.yml]
 

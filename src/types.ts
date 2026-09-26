@@ -260,6 +260,14 @@ export interface RunState {
   };
   blockedReason?: string;
   lastGitHubFailure?: string;
+  /**
+   * Owner-supplied public-history correction for a run blocked on
+   * forbidden internal attribution in the durable execution summary
+   * (issue #24). Used only as the delivery-summary input to
+   * changelog/PR-body builders; the original `execution.summary`
+   * is retained for audit. Set via `resume --corrected-summary`.
+   */
+  correctedSummary?: string;
   pullRequest?: { number: number; url: string };
   createdAt: string;
   updatedAt: string;
