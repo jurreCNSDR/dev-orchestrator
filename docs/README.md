@@ -1,5 +1,10 @@
 # Documentation Index
 
+Getting started:
+
+- [`getting-started/quickstart.md`](getting-started/quickstart.md) — install locally and run one issue in any configured target repository.
+- [`getting-started/roi-calculator.md`](getting-started/roi-calculator.md) — Jurre's ROI Calculator checkout walkthrough.
+
 Canonical product and engineering contracts:
 
 - [`PRODUCT.md`](PRODUCT.md) — product scope, user, boundaries and release goals.
