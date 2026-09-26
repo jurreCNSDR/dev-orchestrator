@@ -71,10 +71,10 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 
 Second hardening pass, from the pre-dogfooding audit of the merged v0.0.1 loop. Publication integrity first, then the credential boundary, then the bounds that stop a good run from being wasted:
 
-- [ ] #23 — Decide the public-history attribution policy scope
-- [ ] #35 — Harden public-history attribution gaps from #23 (blocked by #23)
+- [x] #23 — Decide the public-history attribution policy scope
+- [x] #35 — Harden public-history attribution gaps from #23 (blocked by #23)
 - [x] #24 — Route finalization record failures to a recoverable blocker
-- [ ] #25 — Detect publication-blocking issue content during preflight (blocked by #23)
+- [x] #25 — Detect publication-blocking issue content during preflight (blocked by #23)
 - [ ] #28 — Keep GitHub credentials out of harness and verification child environments
 - [ ] #26 — Align the deterministic verification output bound with real command output
 - [ ] #27 — Bound the coding-harness invocation with an explicit timeout
