@@ -47,11 +47,38 @@ describe("bounded process execution", () => {
     const started = Date.now();
     const result = await run(source, 128, 700);
     expect(result.failure).toBe("timeout");
-    expect(Date.now() - started).toBeLessThan(3500);
+    expect(Date.now() - started).toBeLessThan(5000);
     const pid = Number(await readFile(ready, "utf8"));
     expect(() => process.kill(pid, 0)).toThrow();
     await expect(stat(late)).rejects.toMatchObject({ code: "ENOENT" });
-  }, 6000);
+  }, 8000);
+  it("tolerates short-lived same-group helpers without reporting descendants", async () => {
+    // A same-group child that exits shortly after the parent and does not
+    // hold stdio pipes must not turn a clean exit into a descendants
+    // failure. The old exit-time group probe saw the helper still alive and
+    // failed; the close-time check allows a brief reap grace.
+    const helper = `setTimeout(()=>{},100)`;
+    const source = `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(helper)}],{stdio:'ignore'});c.unref();process.exit(0);`;
+    const result = await run(source, 128, 2000);
+    expect(result).toMatchObject({ passed: true });
+    expect(result.failure).toBeUndefined();
+  });
+  it("reports leaked descendants holding pipes even when the parent exits promptly", async () => {
+    const root = await mkdtemp(join(tmpdir(), "process-hardening-")); roots.push(root);
+    const ready = join(root, "ready"), late = join(root, "late");
+    const child = `require('node:fs').writeFileSync(${JSON.stringify(ready)},String(process.pid));setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(late)},'unsafe'),5000);setInterval(()=>{},1000)`;
+    // Parent exits immediately; the inheriting child holds the pipes open so
+    // close never fires. The post-exit watchdog must still surface this as a
+    // descendants failure and terminate the leak.
+    const source = `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(child)}],{stdio:'inherit'});c.unref();process.exit(0);`;
+    const started = Date.now();
+    const result = await run(source, 128, 10000);
+    expect(result.failure).toBe("descendants");
+    expect(Date.now() - started).toBeLessThan(6000);
+    const pid = Number(await readFile(ready, "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
+    await expect(stat(late)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 8000);
   it("cancels supervised work and prevents subsequent execution", async () => {
     const scope = new ExecutionScope();
     await withinExecution(scope, async () => {

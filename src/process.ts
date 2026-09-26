@@ -18,6 +18,24 @@ function groupExists(pid: number): boolean {
   try { process.kill(-pid, 0); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
 }
+/** Conservative existence probe: any lookup failure other than ESRCH means we cannot prove the group is gone. */
+function groupStillExists(pid: number): boolean {
+  try { return groupExists(pid); }
+  catch { return true; }
+}
+/** Wait briefly for natural reaping before declaring leaked descendants. */
+async function groupGoneSoon(pid: number, graceMs: number): Promise<boolean> {
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    if (!groupStillExists(pid)) return true;
+    await delay(20);
+  }
+  return !groupStillExists(pid);
+}
+// Post-exit grace for stdio close before a missing close implies pipes held by descendants.
+const EXIT_CLOSE_GRACE_MS = 500;
+// Post-close grace for a lingering group leader/zombie or short-lived helper to reap naturally.
+const CLOSE_REAP_GRACE_MS = 200;
 function signalGroup(pid: number, signal: NodeJS.Signals): void {
   try { process.kill(-pid, signal); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
@@ -53,8 +71,12 @@ export async function runProcess(file: string, args: string[], options: ProcessO
     let stopped: Promise<boolean> | undefined;
     let resolveDone!: () => void;
     const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+    let exitWatchdog: ReturnType<typeof setTimeout> | undefined;
+    let closeSettled = false;
+    const clearExitWatchdog = () => { if (exitWatchdog) { clearTimeout(exitWatchdog); exitWatchdog = undefined; } };
     const stop = (reason: CommandFailure) => {
       failure ??= reason;
+      clearExitWatchdog();
       stopped ??= (async () => {
         let confirmed = false;
         try { confirmed = child.pid === undefined || await terminateGroup(child.pid); } catch { confirmed = false; }
@@ -63,6 +85,7 @@ export async function runProcess(file: string, args: string[], options: ProcessO
           if (scope) { scope.terminationConfirmed = false; scope.cancel(); }
         }
         child.stdout?.destroy(); child.stderr?.destroy(); child.unref();
+        closeSettled = true;
         resolveDone();
         return confirmed;
       })();
@@ -76,13 +99,42 @@ export async function runProcess(file: string, args: string[], options: ProcessO
     };
     child.stdout?.on("data", capture(stdout));
     child.stderr?.on("data", capture(stderr));
-    child.once("error", () => { failure ??= "spawn-failure"; resolveDone(); });
+    child.once("error", () => { failure ??= "spawn-failure"; clearExitWatchdog(); closeSettled = true; resolveDone(); });
     child.once("exit", (code) => {
       exitCode = code ?? undefined;
       if (code !== 0) failure ??= "nonzero-exit";
-      if (child.pid && groupExists(child.pid)) stop("descendants");
+      // Do not inspect the process group on exit: the leader may still be
+      // visible as a zombie before Node reaps it, and stdio close has not
+      // necessarily fired. Defer leak detection until close, with a watchdog
+      // for descendants holding pipes open (close never fires).
+      if (stopped || closeSettled) return;
+      if (child.pid === undefined) return;
+      const pid = child.pid;
+      clearExitWatchdog();
+      exitWatchdog = setTimeout(() => {
+        exitWatchdog = undefined;
+        if (stopped || closeSettled) return;
+        if (groupStillExists(pid)) stop("descendants");
+      }, EXIT_CLOSE_GRACE_MS);
     });
-    child.once("close", () => resolveDone());
+    child.once("close", () => {
+      clearExitWatchdog();
+      if (stopped || closeSettled) return;
+      // Close means the leader was reaped and stdio is closed. A remaining
+      // group at this point is a true leaked descendant, but allow a brief
+      // reap grace for short-lived helpers before failing.
+      if (child.pid === undefined) { closeSettled = true; resolveDone(); return; }
+      const pid = child.pid;
+      void (async () => {
+        if (await groupGoneSoon(pid, CLOSE_REAP_GRACE_MS)) {
+          if (stopped || closeSettled) return;
+          closeSettled = true;
+          resolveDone();
+        } else if (!stopped && !closeSettled) {
+          stop("descendants");
+        }
+      })();
+    });
     const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => stop("timeout"), options.timeoutMs);
     const cancel = () => stop("cancelled");
     const standaloneSignal = (signal: NodeJS.Signals) => {
@@ -94,7 +146,7 @@ export async function runProcess(file: string, args: string[], options: ProcessO
     if (scope?.controller.signal.aborted) cancel();
     try { await done; await stopped; }
     finally {
-      clearTimeout(timer); scope?.controller.signal.removeEventListener("abort", cancel);
+      clearTimeout(timer); clearExitWatchdog(); scope?.controller.signal.removeEventListener("abort", cancel);
       if (!scope) { process.removeListener("SIGINT", standaloneSignal); process.removeListener("SIGTERM", standaloneSignal); }
     }
     const decoded = Buffer.concat(chunks).toString("utf8");
