@@ -69,9 +69,24 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 - [x] #14 — Bound prompt, diff, and workflow evidence payloads
 - [x] #15 — Establish repeatable dependency advisory validation
 
+Second hardening pass, from the pre-dogfooding audit of the merged v0.0.1 loop. Publication integrity first, then the credential boundary, then the bounds that stop a good run from being wasted:
+
+- [ ] #23 — Decide the public-history attribution policy scope
+- [ ] #24 — Route finalization record failures to a recoverable blocker
+- [ ] #25 — Detect publication-blocking issue content during preflight (blocked by #23)
+- [ ] #28 — Keep GitHub credentials out of harness and verification child environments
+- [ ] #26 — Align the deterministic verification output bound with real command output
+- [ ] #27 — Bound the coding-harness invocation with an explicit timeout
+- [ ] #29 — Resolve the normalImplementationFlow policy-floor exception
+- [ ] #30 — Make the authoritative owner-decision account explicit
+- [ ] #31 — Make near-miss owner-decision replies self-diagnosing
+- [ ] #32 — Reject unknown run flags and validate state-file placement
+- [ ] #33 — Render the refinement preview as a line diff
+- [ ] #34 — Investigate descendant-detection false positives during dogfooding
+
 ## Release validation
 
-- [ ] #7 — Dogfood the complete v0.0.1 workflow against ROI Calculator (after #9–#15 are resolved or explicitly owner-accepted)
+- [ ] #7 — Dogfood the complete v0.0.1 workflow against ROI Calculator (after #9–#15 and #23–#34 are resolved or explicitly owner-accepted)
 
 ## v0.0.1 release boundary
 
