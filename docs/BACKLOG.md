@@ -72,7 +72,8 @@ The existing prototype code is useful starting implementation, but v0.0.1 is not
 Second hardening pass, from the pre-dogfooding audit of the merged v0.0.1 loop. Publication integrity first, then the credential boundary, then the bounds that stop a good run from being wasted:
 
 - [ ] #23 — Decide the public-history attribution policy scope
-- [ ] #24 — Route finalization record failures to a recoverable blocker
+- [ ] #35 — Harden public-history attribution gaps from #23 (blocked by #23)
+- [x] #24 — Route finalization record failures to a recoverable blocker
 - [ ] #25 — Detect publication-blocking issue content during preflight (blocked by #23)
 - [ ] #28 — Keep GitHub credentials out of harness and verification child environments
 - [ ] #26 — Align the deterministic verification output bound with real command output
@@ -86,7 +87,7 @@ Second hardening pass, from the pre-dogfooding audit of the merged v0.0.1 loop. 
 
 ## Release validation
 
-- [ ] #7 — Dogfood the complete v0.0.1 workflow against ROI Calculator (after #9–#15 and #23–#34 are resolved or explicitly owner-accepted)
+- [ ] #7 — Dogfood the complete v0.0.1 workflow against ROI Calculator (after #9–#15 and #23–#35 are resolved or explicitly owner-accepted)
 
 ## v0.0.1 release boundary
 
