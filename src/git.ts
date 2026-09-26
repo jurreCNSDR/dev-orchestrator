@@ -5,6 +5,7 @@ import { assertRunning } from "./execution-scope.js";
 import { executionGitEnv, repoPinArgs, type GitPin } from "./git-env.js";
 import { InvalidRepositoryPathError } from "./paths.js";
 import { walkAncestorsSymlinkFree } from "./ancestors.js";
+import { hasBacklogRow } from "./backlog.js";
 
 type GitStdio = "inherit" | undefined;
 
@@ -32,6 +33,11 @@ export async function ensureCleanRepository(pin: GitPin): Promise<void> {
   if (!(await isRepositoryClean(pin))) {
     throw new Error("Target repository has uncommitted changes.");
   }
+}
+
+/** Refresh the remote-tracking base before preflight examines its records. */
+export async function fetchBaseBranch(pin: GitPin, baseBranch: string): Promise<void> {
+  await git(pin, ["fetch", "origin", baseBranch]);
 }
 
 /**
@@ -82,6 +88,7 @@ export async function createIssueWorktree(input: {
   baseBranch: string;
   branch: string;
   worktreePath: string;
+  backlogCheck?: { path: string; issueNumber: number };
 }): Promise<void> {
   // Destination first: no fetch, directory or registration may precede proof
   // that the checkout cannot land outside the intended destination.
@@ -89,10 +96,32 @@ export async function createIssueWorktree(input: {
   await ensureCleanRepository(input.pin);
   await git(input.pin, ["fetch", "origin", input.baseBranch], { stdio: "inherit" });
   assertRunning();
+  // Fetch can advance origin/<baseBranch> after preflight. Recheck before
+  // worktree creation so a newer remote snapshot cannot hide a missing row
+  // until finalization. This path has no harness or worktree side effects.
+  if (input.backlogCheck) {
+    const { path, issueNumber } = input.backlogCheck;
+    let backlog: string;
+    try {
+      backlog = await fileAtCommit(input.pin, `origin/${input.baseBranch}`, path);
+    } catch {
+      throw new MissingWorktreeBacklogRowError(issueNumber, path, input.baseBranch);
+    }
+    if (!hasBacklogRow(backlog, issueNumber)) {
+      throw new MissingWorktreeBacklogRowError(issueNumber, path, input.baseBranch);
+    }
+  }
   await mkdir(dirname(resolve(input.worktreePath)), { recursive: true });
   await git(input.pin, ["worktree", "add", "-b", input.branch, input.worktreePath, `origin/${input.baseBranch}`], {
     stdio: "inherit"
   });
+}
+
+export class MissingWorktreeBacklogRowError extends Error {
+  constructor(issueNumber: number, path: string, baseBranch: string) {
+    super(`Backlog row for #${issueNumber} not found in ${path} at origin/${baseBranch}. Add "- [ ] #${issueNumber} — ..." to the base branch before running.`);
+    this.name = "MissingWorktreeBacklogRowError";
+  }
 }
 
 /**
@@ -218,6 +247,7 @@ export async function pushBranch(pin: GitPin, branch: string): Promise<void> {
 
 export interface GitOperations {
   isRepositoryClean(pin: GitPin): Promise<boolean>;
+  fetchBaseBranch(pin: GitPin, baseBranch: string): Promise<void>;
   changedFilesBetween(pin: GitPin, fromRef: string, toRef?: string): Promise<string[]>;
   workingTreeFiles(pin: GitPin): Promise<string[]>;
   headSha(pin: GitPin): Promise<string>;
@@ -229,6 +259,7 @@ export interface GitOperations {
 
 export const productionGitOperations: GitOperations = {
   isRepositoryClean,
+  fetchBaseBranch,
   changedFilesBetween,
   workingTreeFiles,
   headSha,

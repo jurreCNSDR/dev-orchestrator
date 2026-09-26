@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assertPublicHistoryClean } from "../src/public-history.js";
+import { assertPublicHistoryClean, findPublicHistoryViolation } from "../src/public-history.js";
 
 describe("public history guard", () => {
   it("allows implementation-focused completion text", () => {
@@ -40,5 +40,15 @@ describe("public history guard", () => {
     "— OpenCode"
   ])("rejects internal attribution: %s", (text) => {
     expect(() => assertPublicHistoryClean([text])).toThrow(/forbidden internal attribution/i);
+  });
+
+  it("returns the offending construction while keeping allowed subject matter publishable", () => {
+    expect(findPublicHistoryViolation("Fixed timeout: Implemented by Codex for the release")).toEqual({
+      label: "harness/model/agent attribution", match: "Implemented by Codex"
+    });
+    expect(findPublicHistoryViolation("Codex fixed the bug")).toEqual({
+      label: "active-voice harness/model/agent attribution", match: "Codex fixed"
+    });
+    expect(findPublicHistoryViolation("Bound the Codex invocation")).toBeNull();
   });
 });

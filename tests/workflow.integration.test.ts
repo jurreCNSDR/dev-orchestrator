@@ -291,6 +291,7 @@ describe("workflow integration", () => {
     expect(state?.worktreePath).toBeUndefined();
     expect(harness.calls).toEqual([]);
     expect(github.createdPullRequests).toHaveLength(0);
+    expect(github.comments).toEqual([]);
   });
 
   it("runs an explicitly selected issue without consulting backlog order", async () => {
@@ -328,6 +329,17 @@ describe("workflow integration", () => {
     await new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore }).runNext();
 
     expect(github.fetchedIssues).toEqual([41]);
+  });
+
+  it("allows an explicitly selected issue with an already-completed backlog row", async () => {
+    const fixture = await createFixture({ backlog: "# Backlog\n\n- [x] #42 — Integration fixture\n" });
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness();
+    await new WorkflowRunner(fixture.config, { github: new FakeGitHub(fixture.issue), harness, stateStore }).runIssue(42);
+    const state = await stateStore.load();
+    expect(state?.state).toBe("READY_TO_MERGE");
+    expect(harness.calls).toEqual(["plan", "implement", "review"]);
+    expect(await readFile(join(state!.worktreePath!, "docs", "BACKLOG.md"), "utf8")).toContain("- [x] #42 — Integration fixture");
   });
 
   it("blocks an explicitly selected issue when a dependency is unmet", async () => {
@@ -527,14 +539,20 @@ describe("workflow integration", () => {
     const blocked = await stateStore.load();
     expect(blocked?.state).toBe("BLOCKED");
     expect(blocked?.blockedReason).toContain("forbidden internal attribution");
-    expect(formatRunStatus(blocked!)).toContain("--corrected-summary");
+    expect(blocked?.blockedReason).toContain('"Implemented by Codex"');
+    expect(formatRunStatus(blocked!)).toContain("Implemented by Codex");
+    expect(formatRunStatus(blocked!)).toContain("Rename the issue to remove the offending attribution, then run resume.");
+    expect(blocked?.worktreePath).toBeUndefined();
+    expect(harness.calls).toEqual([]);
     expect(github.createdPullRequests).toHaveLength(0);
+    expect(github.comments).toEqual([]);
 
-    // A bare retry stays blocked instead of throwing or leaving
-    // FINALIZING without a blocker.
+    // A bare retry stays blocked before any harness or worktree action.
     await runner.resume();
     expect((await stateStore.load())?.state).toBe("BLOCKED");
     expect((await stateStore.load())?.blockedReason).toContain("forbidden internal attribution");
+    expect(harness.calls).toEqual([]);
+    expect(github.comments).toEqual([]);
 
     fixture.issue.title = "Clean product outcome";
     const callsBefore = harness.calls.length;
@@ -542,8 +560,9 @@ describe("workflow integration", () => {
 
     const recovered = await stateStore.load();
     expect(recovered?.state).toBe("READY_TO_MERGE");
-    expect(recovered?.reviewedSha).toBe(blocked?.reviewedSha);
-    expect(harness.calls).toHaveLength(callsBefore);
+    expect(blocked?.reviewedSha).toBeUndefined();
+    expect(callsBefore).toBe(0);
+    expect(harness.calls).toEqual(["plan", "implement", "review"]);
     expect(github.createdPullRequests).toHaveLength(1);
   });
 
@@ -558,30 +577,80 @@ describe("workflow integration", () => {
     const blocked = await stateStore.load();
     expect(blocked?.state).toBe("BLOCKED");
     expect(blocked?.blockedReason).toContain("Backlog row for #42 not found");
+    expect(blocked?.blockedReason).toContain('docs/BACKLOG.md');
+    expect(blocked?.blockedReason).toContain('"- [ ] #42 — ..."');
     expect(formatRunStatus(blocked!)).toContain("backlog row");
+    expect(blocked?.worktreePath).toBeUndefined();
+    expect(harness.calls).toEqual([]);
     expect(github.createdPullRequests).toHaveLength(0);
+    expect(github.comments).toEqual([]);
 
-    // A bare retry stays blocked instead of throwing or leaving
-    // FINALIZING without a blocker.
+    // A bare retry stays blocked before any harness or worktree action.
     await runner.resume();
     expect((await stateStore.load())?.state).toBe("BLOCKED");
     expect((await stateStore.load())?.blockedReason).toContain("Backlog row for #42 not found");
+    expect(harness.calls).toEqual([]);
+    expect(github.comments).toEqual([]);
 
-    // Restore the row where finalization reads it (the issue worktree),
-    // then resume to the same reviewed SHA with no new harness calls.
-    const worktreeBacklog = join(blocked!.worktreePath!, "docs", "BACKLOG.md");
-    await writeFile(worktreeBacklog, `${await readFile(worktreeBacklog, "utf8")}- [ ] #42 — Integration fixture\n`, "utf8");
-    const callsBefore = harness.calls.length;
+    // Restore the row in the base repo and commit it to preserve the clean
+    // preflight boundary before resuming.
+    const baseBacklog = join(fixture.config.repositoryPath, "docs", "BACKLOG.md");
+    await writeFile(baseBacklog, `${await readFile(baseBacklog, "utf8")}- [ ] #42 — Integration fixture\n`, "utf8");
+    await git(fixture.config.repositoryPath, ["add", "docs/BACKLOG.md"]);
+    await git(fixture.config.repositoryPath, ["commit", "-m", "Restore issue backlog row"]);
+    await git(fixture.config.repositoryPath, ["push", "origin", "main"]);
     await runner.resume();
 
     const recovered = await stateStore.load();
     expect(recovered?.state).toBe("READY_TO_MERGE");
-    expect(recovered?.reviewedSha).toBe(blocked?.reviewedSha);
-    expect(harness.calls).toHaveLength(callsBefore);
+    expect(blocked?.reviewedSha).toBeUndefined();
+    expect(harness.calls).toEqual(["plan", "implement", "review"]);
     expect(github.createdPullRequests).toHaveLength(1);
     expect(await readFile(join(recovered!.worktreePath!, "docs", "BACKLOG.md"), "utf8")).toContain(
       "- [x] #42 — Integration fixture"
     );
+  });
+
+  it("blocks before planning if the row exists only in a clean unpushed local base commit", async () => {
+    const fixture = await createFixture({ backlog: "# Backlog\n\n- [ ] #99 — Other\n" });
+    const backlogPath = join(fixture.config.repositoryPath, "docs", "BACKLOG.md");
+    await writeFile(backlogPath, "# Backlog\n\n- [ ] #99 — Other\n- [ ] #42 — Local only\n");
+    await git(fixture.config.repositoryPath, ["add", "docs/BACKLOG.md"]);
+    await git(fixture.config.repositoryPath, ["commit", "-m", "Add local issue row"]);
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const harness = new FakeHarness();
+
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore }).runIssue(42);
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.blockedReason).toContain("Backlog row for #42 not found in docs/BACKLOG.md");
+    expect(blocked?.worktreePath).toBeUndefined();
+    expect(harness.calls).toEqual([]);
+    expect(github.comments).toEqual([]);
+  });
+
+  it("rechecks a remote base that advances after preflight before creating the worktree", async () => {
+    const fixture = await createFixture();
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const harness = new FakeHarness();
+    const plan = harness.plan.bind(harness);
+    harness.plan = async () => {
+      await writeFile(join(fixture.config.repositoryPath, "docs", "BACKLOG.md"), "# Backlog\n\n- [ ] #99 — Other\n");
+      await git(fixture.config.repositoryPath, ["add", "docs/BACKLOG.md"]);
+      await git(fixture.config.repositoryPath, ["commit", "-m", "Advance remote without issue row"]);
+      await git(fixture.config.repositoryPath, ["push", "origin", "main"]);
+      return plan();
+    };
+
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore }).runIssue(42);
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.blockedReason).toContain("Backlog row for #42 not found");
+    expect(blocked?.worktreePath).toBeDefined(); // reserved destination, never created
+    expect(harness.calls).toEqual(["plan"]);
+    expect(github.comments).toEqual([]);
   });
 
   it("blocks a record-content failure during record application and recovers on resume", async () => {

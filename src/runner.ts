@@ -12,6 +12,7 @@ import {
   diffAgainstBase,
   GitChangedFilesOverflowError,
   GitDiffOverflowError,
+  MissingWorktreeBacklogRowError,
   productionGitOperations,
   removeCreatedWorktree,
   type GitOperations
@@ -178,7 +179,7 @@ export class WorkflowRunner {
 
     const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy, pin: basePin(resolved), git: this.git });
     if (!preflight.passed) {
-      await this.block(state, issue, `Pre-flight failed:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
+      await this.block(state, issue, `Pre-flight failed:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`, { notify: false });
       return;
     }
 
@@ -337,7 +338,7 @@ export class WorkflowRunner {
       }
       const preflight = await runPreflight({ config: this.config, github: this.github, issue, policy: state.policy, pin: basePin(resolved), git: this.git });
       if (!preflight.passed) {
-        await this.block(state, issue, `Pre-flight still fails:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`);
+        await this.block(state, issue, `Pre-flight still fails:\n${preflight.blockers.map((item) => `- ${item}`).join("\n")}`, { notify: false });
         return;
       }
       // Clear the SHA boundary atomically with the successful transition out
@@ -484,10 +485,14 @@ export class WorkflowRunner {
           pin: base,
           baseBranch: this.config.baseBranch,
           branch: state.branch,
-          worktreePath
+          worktreePath,
+          backlogCheck: { path: this.config.backlogPath, issueNumber: issue.number }
         });
       } catch (error) {
         if (error instanceof InvalidRepositoryPathError) throw error;
+        if (error instanceof MissingWorktreeBacklogRowError) {
+          return this.block(state, issue, error.message, { notify: false });
+        }
         return this.block(state, issue, `Could not create isolated worktree: ${errorMessage(error)}`);
       }
       // Freshly created worktrees are validated without a blocker comment so
@@ -1442,14 +1447,16 @@ export class WorkflowRunner {
     return { ...state.execution, summary: state.correctedSummary };
   }
 
-  private async block(state: RunState, issue: Pick<GitHubIssue, "number">, reason: string): Promise<RunState> {    const blocked = await this.stateStore.transition({ ...state, blockedReason: reason }, "BLOCKED");
+  private async block(state: RunState, issue: Pick<GitHubIssue, "number">, reason: string, options: { notify?: boolean } = {}): Promise<RunState> {    const blocked = await this.stateStore.transition({ ...state, blockedReason: reason }, "BLOCKED");
     // Bound the external diagnostic independently of the durable copy: the
     // saved state keeps up to STATE_LIMITS.string bytes, but the GitHub
     // comment is capped lower with an explicit marker so crafted headings,
     // paths or command output cannot be amplified into an oversized public
     // comment.
-    const external = boundBlockerForGitHub(reason).text;
-    await this.github.comment(issue.number, `## Workflow blocked\n\n${external}\n\nResolve the blocker, then run \`resume\`.`);
+    if (options.notify !== false) {
+      const external = boundBlockerForGitHub(reason).text;
+      await this.github.comment(issue.number, `## Workflow blocked\n\n${external}\n\nResolve the blocker, then run \`resume\`.`);
+    }
     return blocked;
   }
 

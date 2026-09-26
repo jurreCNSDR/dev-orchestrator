@@ -115,11 +115,14 @@ function nextAction(state: RunState): string {
   if (state.state === "WAITING_FOR_OWNER") return "Answer the pending decision on GitHub, then run resume.";
   if (state.state === "BLOCKED") {
     const reason = state.blockedReason ?? "";
+    if (/pre-flight (?:failed|still fails):[\s\S]*issue title contains forbidden internal attribution/i.test(reason)) {
+      return "Rename the issue to remove the offending attribution, then run resume.";
+    }
     if (/forbidden internal attribution/i.test(reason)) {
       return "Rename the issue to remove attribution, or resume with --corrected-summary \"...\" rewritten in product/implementation terms.";
     }
     if (/backlog row for #\d+ not found/i.test(reason)) {
-      return "Restore the missing \"- [ ] #N — ...\" backlog row, then run resume.";
+      return "Add the missing \"- [ ] #N — ...\" backlog row to the base branch, push it, then run resume.";
     }
     return "Resolve the blocker or decide how to proceed, then run resume.";
   }

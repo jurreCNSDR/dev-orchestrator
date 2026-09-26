@@ -1,3 +1,5 @@
+import { hasBacklogRow } from "./backlog.js";
+import { findPublicHistoryViolation } from "./public-history.js";
 import { runBoundedCommand } from "./command-runner.js";
 import { assertRunning } from "./execution-scope.js";
 import type { OrchestratorConfig } from "./config.js";
@@ -19,13 +21,33 @@ export async function runPreflight(input: {
   policy: IssueExecutionPolicy;
   /** Validated base-repository pin: preflight reads must target it. */
   pin: GitPin;
-  git: Pick<GitOperations, "isRepositoryClean">;
+  git: Pick<GitOperations, "isRepositoryClean" | "fetchBaseBranch" | "fileAtCommit">;
 }): Promise<PreflightResult> {
   const blockers: string[] = [];
   const evidence: string[] = [];
 
   if (input.issue.state !== "open") {
     blockers.push(`Issue #${input.issue.number} is ${input.issue.state}, not open.`);
+  }
+
+  try {
+    await input.git.fetchBaseBranch(input.pin, input.config.baseBranch);
+    // Worktree creation checks out origin/<baseBranch>, not the (potentially
+    // ahead) local checkout. Check the same repository content finalization
+    // will inherit; no local/remote divergence may bless a missing row.
+    const backlog = await input.git.fileAtCommit(input.pin, `origin/${input.config.baseBranch}`, input.config.backlogPath);
+    if (!hasBacklogRow(backlog, input.issue.number)) {
+      blockers.push(`Backlog row for #${input.issue.number} not found in ${input.config.backlogPath} at origin/${input.config.baseBranch}. Add "- [ ] #${input.issue.number} — ..." to the base branch and push it before running.`);
+    }
+  } catch (error) {
+    assertRunning();
+    blockers.push(`Could not read configured backlog ${input.config.backlogPath} at origin/${input.config.baseBranch} to check for "- [ ] #${input.issue.number} — ...": ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const violation = findPublicHistoryViolation(input.issue.title);
+  if (violation) {
+    const phrase = Array.from(violation.match.replace(/\s+/g, " ")).slice(0, 200).join("");
+    blockers.push(`Issue title contains forbidden internal attribution ("${phrase}", ${violation.label}). Rename the issue in product/implementation terms.`);
   }
 
   if (!(await input.git.isRepositoryClean(input.pin))) {

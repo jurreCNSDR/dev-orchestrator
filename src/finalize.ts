@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rename, rm, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { InvalidRepositoryPathError, assertWorktreeRecordBounds, type WorktreeBinding } from "./paths.js";
 import { assertPublicHistoryClean } from "./public-history.js";
+import { completeBacklogRow } from "./backlog.js";
 import { assertRunning } from "./execution-scope.js";
 import { DEFAULT_PAYLOAD_LIMITS, boundMetadataName, boundPublicHistory, boundText, utf8Bytes } from "./payloads.js";
 import type { ExecutionResult, ReviewFinding, WorkflowRequirements } from "./types.js";
@@ -67,14 +68,7 @@ export async function prepareFinalizationRecords(input: FinalizationRecordInput)
   const backlog = input.sourceBacklog ?? currentBacklog;
   const changelog = input.sourceChangelog ?? currentChangelog;
 
-  const completed = new RegExp(`^\\s*- \\[x\\]\\s+#${input.issueNumber}\\s+—\\s+.+$`, "mi");
-  const backlogResult = completed.test(backlog)
-    ? backlog
-    : (() => {
-        const pattern = new RegExp(`(^\\s*- \\[) (\\]\\s+#${input.issueNumber}\\s+—\\s+.+$)`, "m");
-        if (!pattern.test(backlog)) throw new Error(`Backlog row for #${input.issueNumber} not found.`);
-        return backlog.replace(pattern, "$1x$2");
-      })();
+  const backlogResult = completeBacklogRow(backlog, input.issueNumber);
 
   const entry = buildChangelogEntry(input, input.publicHistoryBytes);
   const issueUrl = `https://github.com/${input.repository}/issues/${input.issueNumber}`;

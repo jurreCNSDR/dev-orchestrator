@@ -1208,6 +1208,10 @@ describe("git worktree identity", () => {
   it("blocks a pre-created worktree symlink before any harness write", async () => {
     const root = await temporaryRoot();
     const repositoryPath = await createRepo(root);
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
     const decoy = await createRepo(root, "decoy");
     const resolved = await resolveRepositoryPaths({
       repositoryPath,
@@ -1349,6 +1353,10 @@ describe("worktree creation boundaries", () => {
   it("fails the run locally with zero GitHub mutations when the destination parent is a symlink", async () => {
     const root = await temporaryRoot();
     const repositoryPath = await createRepo(root);
+    const bare = join(root, "origin.git");
+    await git(root, ["init", "--bare", bare]);
+    await git(repositoryPath, ["remote", "add", "origin", bare]);
+    await git(repositoryPath, ["push", "-u", "origin", "main"]);
     const canonical = await realpath(repositoryPath);
     const victim = join(root, "victim-tree");
     await mkdir(victim, { recursive: true });

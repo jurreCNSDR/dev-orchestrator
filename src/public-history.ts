@@ -32,11 +32,32 @@ const INTERNAL_ATTRIBUTION_PATTERNS: Array<{ pattern: RegExp; label: string }> =
   { pattern: new RegExp(`^\\s*(?:by\\s+|\u2014\\s*|-\\s*)?(?:${HARNESS_NAME})\\s*[.,]?\\s*$`, "im"), label: "harness byline" }
 ];
 
+export interface PublicHistoryViolation {
+  label: string;
+  match: string;
+}
+
+/**
+ * Return the first forbidden self-attribution construction in `text`, or
+ * null when the text is publishable subject matter. Preflight uses this to
+ * name the offending phrase in its blocker; `assertPublicHistoryClean`
+ * below preserves its exact historical throw behavior.
+ */
+export function findPublicHistoryViolation(text: string): PublicHistoryViolation | null {
+  for (const { pattern, label } of INTERNAL_ATTRIBUTION_PATTERNS) {
+    pattern.lastIndex = 0;
+    const found = pattern.exec(text);
+    if (found) {
+      return { label, match: found[0] };
+    }
+  }
+  return null;
+}
+
 export function assertPublicHistoryClean(parts: string[]): void {
   const text = parts.filter(Boolean).join("\n");
-  for (const { pattern, label } of INTERNAL_ATTRIBUTION_PATTERNS) {
-    if (pattern.test(text)) {
-      throw new Error(`Public history contains forbidden internal attribution (${label}). Rewrite the completion text in product/implementation terms.`);
-    }
+  const violation = findPublicHistoryViolation(text);
+  if (violation) {
+    throw new Error(`Public history contains forbidden internal attribution (${violation.label}). Rewrite the completion text in product/implementation terms.`);
   }
 }

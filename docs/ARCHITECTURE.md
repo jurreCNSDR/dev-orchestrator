@@ -426,6 +426,13 @@ Typical checks:
 - prohibited production boundaries are not required.
 
 Preflight is deterministic where possible.
+It fetches the base branch and reads the configured backlog at `origin/<baseBranch>` (the worktree base,
+not the potentially ahead local checkout) and blocks an issue without its
+`- [ ] #N — ...` row (a completed `- [x] #N — ...` row is also accepted).
+It checks the issue title against the owner-approved public-history attribution
+rule. Preflight blockers are persisted locally without posting GitHub comments.
+The backlog row is checked again after worktree creation fetches the base branch,
+before creating the worktree; both checks remain authoritative at finalization.
 
 ---
 
