@@ -584,8 +584,8 @@ exempted.
   `co-authored-by <model>`,
   a bare harness byline (a line containing only the harness name).
 
-Non-`gpt` model families remain a known limitation, deferred to
-multi-harness work (issue #35).
+Non-`gpt` model families remain a known limitation, deferred to v0.0.4
+multi-harness work (decision recorded in #35; `gpt`-only stays).
 
 ### Payload bounds and fail-closed oversized inputs
 
