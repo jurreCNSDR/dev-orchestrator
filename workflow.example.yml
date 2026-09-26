@@ -1,10 +1,10 @@
-repository: jurreCNSDR/roi-calculator
+repository: your-account/your-repository
 # repositoryPath must be the top level of an existing Git worktree (never a
 # symlink; trailing slashes are stripped before that check). backlogPath and
 # changelogPath must resolve beneath it: absolute escapes, raw `..` segments
 # and symlinked record targets are rejected before preflight, and the
 # normalized paths are printed before write-capable work.
-repositoryPath: /absolute/path/to/roi-calculator
+repositoryPath: /absolute/path/to/your-repository
 statePath: .dev-orchestrator/run.json
 backlogPath: docs/BACKLOG.md
 changelogPath: docs/CHANGELOG.md
@@ -63,6 +63,17 @@ githubLimits:
   maxPages: 3
   maxRetries: 3
   baseDelayMs: 1000
+
+# Bound issue, diff, prompt and public/status evidence. Oversized inputs block
+# rather than silently losing requirements or review context.
+payloadLimits:
+  issueBodyBytes: 32768
+  diffBytes: 131072
+  promptBytes: 262144
+  findingBytes: 16000
+  decisionBytes: 16000
+  statusBytes: 8192
+  publicHistoryBytes: 4096
 
 # Workflow code routes to budget classes, not providers. These are conservative
 # current Codex bindings: GPT-5.3-Codex varies reasoning spend for economy through

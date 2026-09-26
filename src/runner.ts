@@ -1467,9 +1467,14 @@ export class WorkflowRunner {
     // No new adapter call or durable mutation can begin after this point.
     scope.cancel();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // Settle budget must comfortably cover the bounded process termination
+    // sequence (SIGTERM 1s + SIGKILL 1s in src/process.ts) plus post-exit
+    // close/reap grace, with headroom for loaded CI schedulers. A timeout
+    // here retains the lock rather than guessing, so patience is safe.
+    const SHUTDOWN_SETTLE_MS = 5000;
     const clean = await Promise.race([
       Promise.all([settled, ...scope.processes].map((promise) => promise.catch(() => undefined))).then(() => true),
-      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 2500); })
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), SHUTDOWN_SETTLE_MS); })
     ]);
     clearTimeout(timer);
     try {
