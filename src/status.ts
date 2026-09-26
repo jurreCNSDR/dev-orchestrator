@@ -116,7 +116,7 @@ function nextAction(state: RunState): string {
   if (state.state === "BLOCKED") {
     const reason = state.blockedReason ?? "";
     if (/forbidden internal attribution/i.test(reason)) {
-      return "Rename the issue to remove attribution, or re-run resume with --corrected-summary \"...\" rewritten in product/implementation terms, then run resume.";
+      return "Rename the issue to remove attribution, or resume with --corrected-summary \"...\" rewritten in product/implementation terms.";
     }
     if (/backlog row for #\d+ not found/i.test(reason)) {
       return "Restore the missing \"- [ ] #N — ...\" backlog row, then run resume.";

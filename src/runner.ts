@@ -1731,7 +1731,7 @@ function finalizationRecordBlockReason(error: unknown, reviewedSha: string | und
   const message = errorMessage(error);
   const shaNote = reviewedSha ? ` Reviewed SHA ${reviewedSha} is preserved with its review and verification evidence; no new harness call is needed to recover.` : "";
   if (/forbidden internal attribution/i.test(message)) {
-    return `Finalization blocked on public-history content: ${message}${shaNote} If the attribution is in the issue title, rename the issue. If it is in the implementation summary, re-run resume with --corrected-summary "..." rewritten in product/implementation terms, then run resume.`;
+    return `Finalization blocked on public-history content: ${message}${shaNote} If the attribution is in the issue title, rename the issue. If it is in the implementation summary, resume with --corrected-summary "..." rewritten in product/implementation terms.`;
   }
   const backlogRow = message.match(/backlog row for #\d+ not found/i);
   if (backlogRow) {
