@@ -92,8 +92,23 @@ describe("run status formatter", () => {
     expect(output).toContain("ambiguous partial writes");
   });
 
-  it("reports a merge-ready PR and final checkpoint", () => {
+  it("gives a correction action for public-history blockers", () => {
     const output = formatRunStatus(state({
+      state: "BLOCKED",
+      blockedReason: "Finalization blocked on public-history content: Public history contains forbidden internal attribution (harness/model/agent attribution)."
+    }));
+    expect(output).toContain("--corrected-summary");
+  });
+
+  it("gives a restore action for a missing backlog row", () => {
+    const output = formatRunStatus(state({
+      state: "BLOCKED",
+      blockedReason: "Finalization blocked: Backlog row for #42 not found."
+    }));
+    expect(output).toContain("backlog row");
+  });
+
+  it("reports a merge-ready PR and final checkpoint", () => {    const output = formatRunStatus(state({
       state: "READY_TO_MERGE",
       finalSha: "final-sha",
       reviewedSha: "reviewed-sha",

@@ -475,6 +475,85 @@ describe("workflow integration", () => {
     expect(github.createdPullRequests).toHaveLength(0);
     expect((await stateStore.load())?.pullRequest).toEqual(github.existingPullRequest);
   });
+
+  it("blocks an attribution match in the execution summary and recovers with --corrected-summary", async () => {
+    const fixture = await createFixture();
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const harness = new FakeHarness({ implementationSummary: "Implemented by Codex." });
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.blockedReason).toContain("forbidden internal attribution");
+    expect(blocked?.reviewedSha).toBeDefined();
+    expect(formatRunStatus(blocked!)).toContain("--corrected-summary");
+    expect(github.createdPullRequests).toHaveLength(0);
+
+    // Resume without a correction stays blocked instead of throwing or
+    // leaving FINALIZING without a blocker.
+    await runner.resume();
+    const stillBlocked = await stateStore.load();
+    expect(stillBlocked?.state).toBe("BLOCKED");
+    expect(stillBlocked?.blockedReason).toContain("forbidden internal attribution");
+
+    const reviewedSha = blocked?.reviewedSha;
+    const callsBefore = harness.calls.length;
+    await runner.resume({ correctedSummary: "Delivered the fixture change in product terms." });
+
+    const recovered = await stateStore.load();
+    expect(recovered?.state).toBe("READY_TO_MERGE");
+    expect(recovered?.reviewedSha).toBe(reviewedSha);
+    expect(recovered?.correctedSummary).toBe("Delivered the fixture change in product terms.");
+    expect(recovered?.execution?.summary).toBe("Implemented by Codex.");
+    expect(harness.calls).toHaveLength(callsBefore);
+    expect(github.createdPullRequests).toHaveLength(1);
+    expect(await readFile(join(recovered!.worktreePath!, "docs", "CHANGELOG.md"), "utf8")).toContain(
+      "Delivered the fixture change in product terms."
+    );
+  });
+
+  it("blocks an attribution match in the issue title and recovers after rename", async () => {
+    const fixture = await createFixture({
+      issues: [{ number: 42, title: "Implemented by Codex", body: "", state: "open" }]
+    });
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const harness = new FakeHarness();
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.blockedReason).toContain("forbidden internal attribution");
+    expect(formatRunStatus(blocked!)).toContain("--corrected-summary");
+    expect(github.createdPullRequests).toHaveLength(0);
+
+    fixture.issue.title = "Clean product outcome";
+    const callsBefore = harness.calls.length;
+    await runner.resume();
+
+    const recovered = await stateStore.load();
+    expect(recovered?.state).toBe("READY_TO_MERGE");
+    expect(recovered?.reviewedSha).toBe(blocked?.reviewedSha);
+    expect(harness.calls).toHaveLength(callsBefore);
+    expect(github.createdPullRequests).toHaveLength(1);
+  });
+
+  it("blocks a missing backlog row with the row named", async () => {
+    const fixture = await createFixture({ backlog: "# Backlog\n\n- [ ] #99 — Other\n" });
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const github = new FakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness: new FakeHarness(), stateStore });
+
+    await runner.runIssue(42);
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.blockedReason).toContain("Backlog row for #42 not found");
+    expect(formatRunStatus(blocked!)).toContain("backlog row");
+    expect(github.createdPullRequests).toHaveLength(0);
+  });
 });
 
 class FakeGitHub implements GitHubPort {
@@ -536,7 +615,7 @@ class FakeHarness {
   readonly calls: string[] = [];
   private reviewCalls = 0;
 
-  constructor(private readonly options: { reviewDefectFirst?: boolean; planNeedsOwner?: boolean; implementationCrash?: boolean } = {}) {}
+  constructor(private readonly options: { reviewDefectFirst?: boolean; planNeedsOwner?: boolean; implementationCrash?: boolean; implementationSummary?: string } = {}) {}
 
   async refine(): Promise<RefinementResult> {
     throw new Error("refinement is not used by workflow tests");
@@ -572,7 +651,7 @@ class FakeHarness {
     this.calls.push("implement");
     await writeFile(join(cwd, "implementation.txt"), "implemented\n", "utf8");
     if (this.options.implementationCrash) throw new Error("implementation process interrupted");
-    return { status: "COMPLETED", summary: "Implemented the fixture change.", validation: [], risks: [] };
+    return { status: "COMPLETED", summary: this.options.implementationSummary ?? "Implemented the fixture change.", validation: [], risks: [] };
   }
 
   async review(): Promise<ReviewResult> {

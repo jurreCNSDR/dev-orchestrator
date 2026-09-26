@@ -5,7 +5,7 @@ import type { OrchestratorConfig } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
 import { GitHubClient, GitHubRequestError, GitHubTruncatedError, DEFAULT_GITHUB_LIMITS, type GitHubIssue, type GitHubPort } from "./github.js";
 import { CodexCliHarness, type CodingHarness } from "./harness.js";
-import { StateStore } from "./state.js";
+import { StateStore, STATE_LIMITS } from "./state.js";
 import {
   CHANGED_FILES_MAX_BYTES,
   createIssueWorktree,
@@ -56,8 +56,10 @@ import {
   type PayloadLimits,
 } from "./payloads.js";
 import { HarnessOutputMissingError, HarnessOutputOverflowError, HarnessOutputParseError } from "./harness.js";
+import { assertPublicHistoryClean } from "./public-history.js";
 import { ZodError } from "zod";
 import type {
+  ExecutionResult,
   ModelRole,
   OwnerDecisionRequest,
   ReviewFinding,
@@ -70,6 +72,13 @@ import type {
 export interface RunnerOptions {
   watch?: boolean;
   pollSeconds?: number;
+  /**
+   * Owner-supplied public-history correction (issue #24). Only valid
+   * on `resume` when the saved run is BLOCKED on forbidden internal
+   * attribution. Stored as `correctedSummary` and used only for
+   * changelog/PR-body inputs; the original execution summary is kept.
+   */
+  correctedSummary?: string;
 }
 
 export class WorkflowRunner {
@@ -274,6 +283,10 @@ export class WorkflowRunner {
       return;
     }
 
+    if (options.correctedSummary !== undefined) {
+      state = await this.acceptCorrectedSummary(state, issue, options.correctedSummary);
+    }
+
     if (state.state === "BLOCKED") {
       // Durable SHA boundary is the safety gate, never diagnostic wording:
       // whenever a rejected-write record exists, recovery requires both a
@@ -329,7 +342,12 @@ export class WorkflowRunner {
       }
       // Clear the SHA boundary atomically with the successful transition out
       // of BLOCKED; a new rejection will persist a fresh record.
-      state = { ...state, state: state.plan ? "IMPLEMENTING" : "PLANNING", blockedReason: undefined, rejectedWrite: undefined, updatedAt: new Date().toISOString() };
+      // Finalization-ready runs (plan + completed execution + reviewed SHA)
+      // return to FINALIZING so resume retries record preparation with the
+      // fresh issue title / corrected summary instead of re-running
+      // implementation/review harness stages (issue #24).
+      const resumeState = isFinalizationReady(state) ? "FINALIZING" : state.plan ? "IMPLEMENTING" : "PLANNING";
+      state = { ...state, state: resumeState, blockedReason: undefined, rejectedWrite: undefined, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
     } else if (state.rejectedWrite) {
       // A rejected-write record must never survive outside BLOCKED: fail
@@ -1049,9 +1067,22 @@ export class WorkflowRunner {
     try {
       await this.finalizeChecked(state, issue);
     } catch (error) {
-      if (!(error instanceof InvalidRepositoryPathError)) throw error;
-      const checkpoint = await this.stateStore.load() ?? state;
-      await this.block(checkpoint, issue, `Finalization record boundary check failed: ${errorMessage(error)}`);
+      if (error instanceof InvalidRepositoryPathError) {
+        const checkpoint = await this.stateStore.load() ?? state;
+        await this.block(checkpoint, issue, `Finalization record boundary check failed: ${errorMessage(error)}`);
+        return;
+      }
+      // Safety net for record-content failures (issue #24): public-history
+      // and backlog-row errors must become a recoverable BLOCKED handoff,
+      // never an unhandled throw that leaves FINALIZING without a blocker.
+      // Transient GitHub/push errors still propagate to preserve the
+      // FINALIZING + lastGitHubFailure retry path.
+      if (isRecordContentError(error)) {
+        const checkpoint = await this.stateStore.load() ?? state;
+        await this.block(checkpoint, issue, finalizationRecordBlockReason(error, checkpoint.reviewedSha));
+        return;
+      }
+      throw error;
     }
   }
 
@@ -1110,23 +1141,30 @@ export class WorkflowRunner {
       let finalSha: string;
       if (currentSha === state.reviewedSha) {
         const findings = currentFindings(state, currentSha);
-        const records = await prepareFinalizationRecords({
-          repositoryPath: cwd,
-          backlogPath: this.config.backlogPath,
-          changelogPath: this.config.changelogPath,
-          worktreeBinding: binding,
-          repository: this.config.repository,
-          issueNumber: issue.number,
-          issueTitle: issue.title,
-          execution: state.execution!,
-          verification,
-          reviewCycle: state.reviewCycle,
-          findings,
-          reviewsRequired: state.policy.requirements.freshIndependentReview || state.policy.requirements.adversarialSecurityReview,
-          workflowRequirements: state.policy.requirements,
-          historyDate: state.createdAt.slice(0, 10),
-          publicHistoryBytes: this.payloadLimits().publicHistoryBytes
-        });
+        const historyExecution = this.executionForHistory(state);
+        let records;
+        try {
+          records = await prepareFinalizationRecords({
+            repositoryPath: cwd,
+            backlogPath: this.config.backlogPath,
+            changelogPath: this.config.changelogPath,
+            worktreeBinding: binding,
+            repository: this.config.repository,
+            issueNumber: issue.number,
+            issueTitle: issue.title,
+            execution: historyExecution,
+            verification,
+            reviewCycle: state.reviewCycle,
+            findings,
+            reviewsRequired: state.policy.requirements.freshIndependentReview || state.policy.requirements.adversarialSecurityReview,
+            workflowRequirements: state.policy.requirements,
+            historyDate: state.createdAt.slice(0, 10),
+            publicHistoryBytes: this.payloadLimits().publicHistoryBytes
+          });
+        } catch (error) {
+          await this.block(state, issue, finalizationRecordBlockReason(error, state.reviewedSha));
+          return;
+        }
         // Narrow the swap window to the minimum: re-prove the exact record
         // files `prepare` produced, against the same binding, before apply.
         try {
@@ -1138,9 +1176,15 @@ export class WorkflowRunner {
         try {
           await this.applyRecords(records);
         } catch (error) {
-          if (!(error instanceof InvalidRepositoryPathError)) throw error;
-          await this.block(state, issue, `Finalization record boundary check failed: ${errorMessage(error)}`);
-          return;
+          if (error instanceof InvalidRepositoryPathError) {
+            await this.block(state, issue, `Finalization record boundary check failed: ${errorMessage(error)}`);
+            return;
+          }
+          if (isRecordContentError(error)) {
+            await this.block(state, issue, finalizationRecordBlockReason(error, state.reviewedSha));
+            return;
+          }
+          throw error;
         }
         try {
           await checkRecords(records.backlogPath, records.changelogPath);
@@ -1178,7 +1222,7 @@ export class WorkflowRunner {
             repository: this.config.repository,
             issueNumber: issue.number,
             issueTitle: issue.title,
-            execution: state.execution!,
+            execution: this.executionForHistory(state),
             verification,
             reviewCycle: state.reviewCycle,
             findings: currentFindings(state, state.reviewedSha!),
@@ -1191,6 +1235,14 @@ export class WorkflowRunner {
           });
           await validateFinalizationRecords(recoveredRecords);
         } catch (error) {
+          if (error instanceof InvalidRepositoryPathError) {
+            await this.block(state, issue, `Recovered finalization commit content is not the expected validated record update: ${errorMessage(error)}`);
+            return;
+          }
+          if (isRecordContentError(error)) {
+            await this.block(state, issue, finalizationRecordBlockReason(error, state.reviewedSha));
+            return;
+          }
           await this.block(state, issue, `Recovered finalization commit content is not the expected validated record update: ${errorMessage(error)}`);
           return;
         }
@@ -1239,12 +1291,24 @@ export class WorkflowRunner {
     const findings = currentFindings(state, state.reviewedSha!);
     // Failure keeps FINALIZING intact: resume must reconcile publication, not
     // return to implementation/preflight and lose the final SHA boundary.
+    // Record-content failures in the PR body (issue #24) still become a
+    // recoverable BLOCKED handoff with the persisted finalSha intact.
+    let prBody;
+    try {
+      prBody = buildPullRequestBody({ issueNumber: issue.number, execution: this.executionForHistory(state), verification, findings, workflowRequirements: state.policy.requirements, publicHistoryBytes: this.payloadLimits().publicHistoryBytes });
+    } catch (error) {
+      if (isRecordContentError(error)) {
+        await this.block(state, issue, finalizationRecordBlockReason(error, state.reviewedSha));
+        return;
+      }
+      throw error;
+    }
     const existingPr = await this.github.findOpenPullRequestForIssue(issue.number, { head: state.branch, base: this.config.baseBranch });
     const pr = existingPr ?? await this.github.createPullRequest({
       title: issue.title,
       head: state.branch,
       base: this.config.baseBranch,
-      body: buildPullRequestBody({ issueNumber: issue.number, execution: state.execution!, verification, findings, workflowRequirements: state.policy.requirements, publicHistoryBytes: this.payloadLimits().publicHistoryBytes })
+      body: prBody
     });
     state = { ...state, pullRequest: pr, updatedAt: new Date().toISOString() };
     state = await this.stateStore.transition(state, "READY_TO_MERGE");
@@ -1330,8 +1394,55 @@ export class WorkflowRunner {
     }
   }
 
-  private async block(state: RunState, issue: Pick<GitHubIssue, "number">, reason: string): Promise<RunState> {
-    const blocked = await this.stateStore.transition({ ...state, blockedReason: reason }, "BLOCKED");
+  /**
+   * Accept an owner-supplied public-history correction (issue #24).
+   * Valid only when the saved run is BLOCKED on forbidden internal
+   * attribution. The correction is validated with the same guard used
+   * for publication, bounded to the durable string ceiling, and stored
+   * as `correctedSummary` without touching SHAs, reviews or verification
+   * evidence. The BLOCKED clearance below then retries finalization.
+   * Misuse (wrong state, wrong blocker, empty/oversized/forbidden text,
+   * or an unresolved rejected write) fails locally with no state mutation.
+   */
+  private async acceptCorrectedSummary(state: RunState, issue: Pick<GitHubIssue, "number">, correctedSummary: string): Promise<RunState> {
+    void issue;
+    if (state.state !== "BLOCKED") {
+      throw new Error("--corrected-summary can only be used when the saved run is BLOCKED. The current state is " + state.state + ".");
+    }
+    if (state.rejectedWrite) {
+      throw new Error("--corrected-summary cannot be combined with an unresolved rejected write. Reset the worktree to the pre-call SHA first, then resume without the flag or with a correction only for a public-history blocker.");
+    }
+    if (!isPublicHistoryBlocker(state.blockedReason)) {
+      throw new Error("--corrected-summary can only be used for runs blocked on public-history content. Resolve the current blocker, then run resume.");
+    }
+    const value = correctedSummary.trim();
+    if (!value) throw new Error("--corrected-summary requires a non-empty value.");
+    if (Buffer.byteLength(value) > STATE_LIMITS.string) {
+      throw new Error(`--corrected-summary exceeds ${STATE_LIMITS.string} bytes. Narrow the correction text.`);
+    }
+    try {
+      assertPublicHistoryClean([value]);
+    } catch (error) {
+      throw new Error(`Corrected summary still contains forbidden internal attribution: ${errorMessage(error)} Rewrite the correction in product/implementation terms.`);
+    }
+    const updated = { ...state, correctedSummary: value, updatedAt: new Date().toISOString() };
+    await this.stateStore.save(updated);
+    return updated;
+  }
+
+  /**
+   * Public-history input for changelog/PR builders (issue #24). The owner
+   * correction, when present, replaces only the delivery summary; the
+   * durable `execution` record (including the original summary) is kept
+   * for audit and evidence boundaries are unchanged.
+   */
+  private executionForHistory(state: RunState): ExecutionResult {
+    if (!state.execution) throw new Error("Finalization requires completed execution.");
+    if (!state.correctedSummary) return state.execution;
+    return { ...state.execution, summary: state.correctedSummary };
+  }
+
+  private async block(state: RunState, issue: Pick<GitHubIssue, "number">, reason: string): Promise<RunState> {    const blocked = await this.stateStore.transition({ ...state, blockedReason: reason }, "BLOCKED");
     // Bound the external diagnostic independently of the durable copy: the
     // saved state keeps up to STATE_LIMITS.string bytes, but the GitHub
     // comment is capped lower with an explicit marker so crafted headings,
@@ -1579,6 +1690,54 @@ function isFinished(state: RunState["state"]): boolean {
 
 function isAmbiguousWriteBlocker(state: RunState): boolean {
   return /uncommitted changes|partial write|ambiguous/i.test(state.blockedReason ?? "");
+}
+
+/**
+ * Finalization-ready evidence (issue #24): plan plus completed execution
+ * and a reviewed implementation. Runs blocked with this evidence return
+ * to FINALIZING on resume instead of re-running harness stages.
+ */
+function isFinalizationReady(state: RunState): boolean {
+  return !!state.plan
+    && state.execution?.status === "COMPLETED"
+    && !!state.implementationSha
+    && !!state.verification
+    && !!state.reviewedSha;
+}
+
+function isPublicHistoryBlocker(blockedReason: string | undefined): boolean {
+  return /forbidden internal attribution|public history/i.test(blockedReason ?? "");
+}
+
+/**
+ * Record-content failures from finalization record preparation,
+ * application, validation, or PR-body assembly (issue #24). Matched on
+ * diagnostic wording so the safety net in finalize() catches the same
+ * inputs the explicit call-site handlers cover. Git/IO/transient GitHub
+ * errors are not record-content errors and keep their existing paths.
+ */
+function isRecordContentError(error: unknown): boolean {
+  const message = errorMessage(error);
+  return /forbidden internal attribution|backlog row for #\d+ not found|finalization record|recovered finalization|expected validated record update|expected generated backlog/i.test(message);
+}
+
+/**
+ * Actionable BLOCKED reason for a finalization record-content failure.
+ * Names the specific cause (attribution label or missing backlog row)
+ * and the next owner action, and records the preserved reviewed SHA so
+ * resume can retry the same evidence (issue #24).
+ */
+function finalizationRecordBlockReason(error: unknown, reviewedSha: string | undefined): string {
+  const message = errorMessage(error);
+  const shaNote = reviewedSha ? ` Reviewed SHA ${reviewedSha} is preserved with its review and verification evidence; no new harness call is needed to recover.` : "";
+  if (/forbidden internal attribution/i.test(message)) {
+    return `Finalization blocked on public-history content: ${message}${shaNote} If the attribution is in the issue title, rename the issue. If it is in the implementation summary, re-run resume with --corrected-summary "..." rewritten in product/implementation terms, then run resume.`;
+  }
+  const backlogRow = message.match(/backlog row for #\d+ not found/i);
+  if (backlogRow) {
+    return `Finalization blocked: ${message}${shaNote} Restore the missing "- [ ] #N — ..." backlog row for the issue, then run resume.`;
+  }
+  return `Finalization record preparation failed: ${message}${shaNote} Resolve the cause, then run resume.`;
 }
 
 function errorMessage(error: unknown): string {

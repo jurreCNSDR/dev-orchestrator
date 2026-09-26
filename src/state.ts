@@ -65,6 +65,7 @@ const stateSchema = z.object({
     headAfter: sha.nullable(),
   }).strict().optional(),
   blockedReason: text.optional(),
+  correctedSummary: text.optional(),
   pullRequest: z.object({ number: z.number().int().positive(), url: nonempty.pipe(z.string().url()) }).strict().optional(), createdAt: timestamp, updatedAt: timestamp
 }).strict().superRefine((state, ctx) => {
   const fail = (message: string) => ctx.addIssue({ code: "custom", message });
@@ -163,6 +164,7 @@ function truncateEvidence(state: RunState): RunState {
     result.execution.validation = result.execution.validation.map((item) => cut(item));
     result.execution.risks = result.execution.risks.map((item) => cut(item));
   }
+  if (result.correctedSummary) result.correctedSummary = cut(result.correctedSummary);
   for (const check of result.verification?.checks ?? []) {
     if (Buffer.byteLength(check.output) > STATE_LIMITS.output) check.truncated = true;
     check.output = cut(check.output, STATE_LIMITS.output);
