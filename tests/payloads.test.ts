@@ -1038,7 +1038,8 @@ class PayloadFakeGitHub implements GitHubPort {
     this.comments.push(body);
     return { id: this.comments.length, createdAt: "2026-01-01T00:00:00Z" };
   }
-  async latestDecision(): Promise<string | null> { return null; }
+  async latestDecision(): Promise<string | null> { return (await this.inspectDecision()).answer; }
+  async inspectDecision(): Promise<import("../src/github.js").DecisionInspection> { return { answer: null, nearMiss: null }; }
   async getRepositoryOwnerType(): Promise<"User"> { return "User"; }
   async findOpenPullRequestForIssue(): Promise<{ number: number; url: string } | null> { return null; }
   async createPullRequest(): Promise<{ number: number; url: string }> {
@@ -1051,6 +1052,7 @@ class PayloadFakeGitHub implements GitHubPort {
 class PayloadDecisionGitHub extends PayloadFakeGitHub {
   constructor(issue: GitHubIssue, private readonly answer: string) { super(issue); }
   override async latestDecision(): Promise<string | null> { return this.answer; }
+  override async inspectDecision(): Promise<import("../src/github.js").DecisionInspection> { return { answer: this.answer, nearMiss: null }; }
 }
 
 /**

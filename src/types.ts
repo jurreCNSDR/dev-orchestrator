@@ -230,6 +230,20 @@ export interface RunState {
   pendingDecision?: OwnerDecisionRequest;
   /** GitHub's durable request identity, never an operational/poll timestamp. */
   pendingDecisionComment?: { id: number; createdAt: string };
+  /**
+   * Last observed near-miss owner-decision reply (issue #31). Operator
+   * diagnostic only: records that a `/decision`-like reply was seen in
+   * the request window but not accepted, with the reason. Never comment
+   * body content. Cleared when the gate is answered. Lets `status` stay
+   * pure while distinguishing "waiting, nothing seen" from "waiting, a
+   * reply was seen but not accepted".
+   */
+  lastDecisionNearMiss?: {
+    reason: "unrecognized-prefix" | "wrong-account" | "not-strictly-later";
+    author: string;
+    commentId?: number;
+    observedAt: string;
+  };
   pendingRemediationFindings?: ReviewFinding[];
   pendingRemediationSource?: "verification" | "review";
   /**

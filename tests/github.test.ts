@@ -9,6 +9,8 @@ import {
   GitHubClient,
   GitHubRequestError,
   GitHubTruncatedError,
+  describeDecisionNearMisses,
+  formatDecisionNearMiss,
   matchOpenPullRequestForIssue,
   selectDecisionComment
 } from "../src/github.js";
@@ -141,6 +143,67 @@ function fillerComments(count: number, startMinutes = 0): CommentStub[] {
     comment(OWNER, `filler ${index}`, new Date(Date.UTC(2026, 0, 1, 0, startMinutes + index)).toISOString())
   );
 }
+
+describe("decision near-miss diagnostics", () => {
+  const anchor = "2026-01-01T00:05:00Z";
+  const later = "2026-01-01T00:05:01Z";
+  it.each([
+    [OWNER, "/decision: private answer", later, "unrecognized-prefix"],
+    [OWNER, "/decision\nprivate answer", later, "unrecognized-prefix"],
+    [OWNER, "/decision\tprivate answer", later, "unrecognized-prefix"],
+    [OWNER, "/decision", later, "unrecognized-prefix"],
+    ["intruder", "/decision private answer", later, "wrong-account"],
+    [OWNER, "/decision private answer", anchor, "not-strictly-later"]
+  ])("diagnoses %s %s without exposing the answer", async (author, body, createdAt, reason) => {
+    const stub = new StubOctokit([{ ...comment(author!, body!, createdAt!), id: 4 }]);
+    const result = await client(stub).inspectDecision(31, anchor, 3);
+    expect(result).toEqual({ answer: null, nearMiss: { id: 4, author, createdAt, reason } });
+    expect(stub.calls).toHaveLength(1);
+    expect(stub.calls[0]?.params["since"]).toBe("2026-01-01T00:04:59.000Z");
+    expect(JSON.stringify(result)).not.toContain("private answer");
+    expect(formatDecisionNearMiss(result.nearMiss!, OWNER)).not.toContain("private answer");
+  });
+
+  it("keeps case-insensitive valid answers and syntax edits accepted in the shared window", async () => {
+    const items = [{ ...comment(OWNER, "/decision: yes", later), id: 4 }];
+    const stub = new StubOctokit(items), api = client(stub);
+    expect((await api.inspectDecision(31, anchor, 3)).answer).toBeNull();
+    items[0]!.body = "  /Decision YES  ";
+    expect(await api.inspectDecision(31, anchor, 3)).toEqual({ answer: "YES", nearMiss: null });
+    expect(stub.calls).toHaveLength(2);
+    items[0]!.created_at = anchor;
+    expect((await api.inspectDecision(31, anchor, 3)).nearMiss?.reason).toBe("not-strictly-later");
+  });
+
+  it("ignores chatter and historical IDs and honors a newer decider request", () => {
+    const items = [
+      { ...comment(OWNER, "/decision: historical", later), id: 2 },
+      { ...comment(OWNER, "## Owner decision required", later), id: 5 },
+      { ...comment(OWNER, "/decision yes", later), id: 6 },
+      { ...comment(OWNER, "Thanks!", later), id: 7 },
+      { ...comment(OWNER, "/decisionary", later), id: 8 }
+    ];
+    expect(describeDecisionNearMisses(items, OWNER, anchor, 3)).toEqual([
+      { id: 6, author: OWNER, createdAt: later, reason: "not-strictly-later" }
+    ]);
+    expect(selectDecisionComment(items, OWNER, anchor, 3)).toBeNull();
+  });
+
+  it("bounds and sanitizes diagnostic metadata", () => {
+    const misses = describeDecisionNearMisses([comment("evil\n" + "x".repeat(500), "/decision secret", later)], OWNER, anchor);
+    expect(misses[0]?.author).toHaveLength(100);
+    expect(misses[0]?.author).not.toContain("\n");
+    expect(formatDecisionNearMiss(misses[0]!, OWNER)).not.toContain("secret");
+  });
+
+  it("fails closed when a near-miss is in a truncated window", async () => {
+    const stub = new StubOctokit([
+      comment(OWNER, "/decision: yes", later), comment(OWNER, "/decision accepted", later)
+    ]);
+    await expect(client(stub, { perPage: 1, maxPages: 1 }).inspectDecision(31, anchor)).rejects.toBeInstanceOf(GitHubTruncatedError);
+    expect(stub.calls).toHaveLength(2);
+  });
+});
 
 describe("bounded GitHub lookups", () => {
   it("sends since and selects only the owner decision after the request anchor", async () => {

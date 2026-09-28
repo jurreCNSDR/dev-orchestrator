@@ -132,6 +132,15 @@ pnpm dev -- run 123 --watch --config workflow.yml
 
 Keep this terminal and machine running. `--watch` polls for owner answers if a material decision is needed. On the GitHub issue, reply **from the configured decider account (`decisionOwner` in `workflow.yml`, defaulting to the repository owner)** with `/decision <your answer>` when requested. Organisation-owned repositories must set `decisionOwner` to your human login, otherwise preflight blocks before any write-capable work. Without `--watch`, the run stops at the decision gate and you can continue it later.
 
+Use a literal space after `/decision` and a nonempty answer; `/Decision yes`
+also works, but `/decision: yes` or a newline immediately after the command
+does not. The comment must be created strictly later than the request—even a
+same-second reply needs a new comment. Editing can correct syntax but cannot
+change creation time. Rejected decision-like replies produce a local diagnostic
+once per poll (or in the non-watch resume error), identifying the reason and
+comment metadata without quoting the answer. `status` retains the last observed
+rejection until the gate is answered or replaced; it does not poll GitHub.
+
 Want the first unchecked issue in `docs/BACKLOG.md` instead? Use `pnpm dev -- run --backlog --watch --config workflow.yml`. It runs **one issue**, not the whole backlog. Either selection method still checks issue dependencies and preflight.
 
 ## 6. Check the result or continue after an interruption

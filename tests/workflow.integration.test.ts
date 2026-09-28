@@ -2,14 +2,14 @@ import { lstat, mkdir, mkdtemp, readFile, rm, writeFile, rename, symlink } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkflowRunner } from "../src/runner.js";
 import { HarnessTimeoutError } from "../src/harness.js";
 import { applyFinalizationRecords } from "../src/finalize.js";
 import { runVerification } from "../src/verify.js";
 import { StateStore } from "../src/state.js";
 import type { OrchestratorConfig } from "../src/config.js";
-import { DEFAULT_GITHUB_LIMITS, GitHubRequestError, GitHubTruncatedError, type CommentReference, type GitHubIssue, type GitHubPort, type PullRequestTarget } from "../src/github.js";
+import { DEFAULT_GITHUB_LIMITS, GitHubRequestError, GitHubTruncatedError, type CommentReference, type DecisionInspection, type DecisionNearMiss, type GitHubIssue, type GitHubPort, type PullRequestTarget } from "../src/github.js";
 import { formatRunStatus } from "../src/status.js";
 import type {
   ExecutionResult,
@@ -231,6 +231,44 @@ describe("workflow integration", () => {
     expect(state?.ownerDecisions[0]?.answer).toBe("Use the documented repository convention.");
     expect(stateStore.transitions).toContain("WAITING_FOR_OWNER");
     expect(harness.calls).toEqual(["plan", "implement", "review"]);
+  });
+
+  it("persists a non-watch near-miss once, reports each watch observation, and clears it on acceptance", async () => {
+    const fixture = await createFixture();
+    const stateStore = new StateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness({ planNeedsOwner: true });
+    const github = new FakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+    await runner.runNext();
+    const request = (await stateStore.load())!.pendingDecisionComment!;
+    expect(github.comments.join("\n")).toContain("literal space before a nonempty answer");
+    expect(github.comments.join("\n")).toContain("Editing can fix syntax");
+    const commentCount = github.comments.length;
+    github.nearMiss = { id: request.id + 1, author: "other", createdAt: request.createdAt, reason: "wrong-account" };
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await expect(runner.resume()).rejects.toThrow("Seen a decision-like reply that was not accepted");
+      expect(log.mock.calls.flat().join("\n")).not.toContain("Seen a decision-like reply");
+      const waiting = (await stateStore.load())!;
+      expect(waiting.state).toBe("WAITING_FOR_OWNER");
+      expect(waiting.pendingDecisionComment).toEqual(request);
+      expect(waiting.lastDecisionNearMiss).toMatchObject({ commentId: request.id + 1, reason: "wrong-account", author: "other" });
+      expect(harness.calls).toEqual(["plan"]);
+      expect(github.comments).toHaveLength(commentCount);
+      await expect(runner.resume()).rejects.toThrow("wrong-account");
+      expect((await stateStore.load())!.lastDecisionNearMiss).toEqual(waiting.lastDecisionNearMiss);
+      let polls = 0;
+      github.onDecisionLookup = () => { if (++polls === 3) github.decision = "Approved"; };
+      await runner.resume({ watch: true, pollSeconds: 0.001 });
+      expect(log.mock.calls.flat().filter((line) => String(line).includes("Seen a decision-like reply"))).toHaveLength(2);
+      expect(github.decisionLookups).toEqual(Array.from({ length: 5 }, () => ({ since: request.createdAt, requestId: request.id })));
+      const completed = (await stateStore.load())!;
+      expect(completed.lastDecisionNearMiss).toBeUndefined();
+      expect(completed.ownerDecisions[0]?.answer).toBe("Approved");
+      expect(completed.state).toBe("READY_TO_MERGE");
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("preserves an explicit review requirement when the issue is weakened while paused", async () => {
@@ -827,10 +865,16 @@ class FakeGitHub implements GitHubPort {
   }
 
   async latestDecision(_issueNumber: number, since?: string, requestId?: number): Promise<string | null> {
+    return (await this.inspectDecision(_issueNumber, since, requestId)).answer;
+  }
+
+  nearMiss: DecisionNearMiss | null = null;
+
+  async inspectDecision(_issueNumber: number, since?: string, requestId?: number): Promise<DecisionInspection> {
     this.decisionLookups.push({ since, requestId });
     this.onDecisionLookup?.();
     if (this.decisionError) throw this.decisionError;
-    return this.decision;
+    return { answer: this.decision, nearMiss: this.decision ? null : this.nearMiss };
   }
 
   ownerType: "User" | "Organization" | "Other" = "User";

@@ -56,6 +56,12 @@ const stateSchema = z.object({
   requiredSpecialVerifications: z.array(specialKind).max(3).optional(),
   ownerDecisions: z.array(decision.extend({ answer: nonempty, answeredAt: timestamp })).max(100), pendingDecision: decision.optional(),
   pendingDecisionComment: z.object({ id: z.number().int().positive().safe(), createdAt: timestamp }).strict().optional(),
+  lastDecisionNearMiss: z.object({
+    reason: z.enum(["unrecognized-prefix", "wrong-account", "not-strictly-later"]),
+    author: z.string().max(100).regex(/^[a-zA-Z0-9_.:@+?-]+$/),
+    commentId: z.number().int().positive().safe().optional(),
+    observedAt: timestamp
+  }).strict().optional(),
   lastGitHubFailure: text.optional(),
   pendingRemediationFindings: findings.optional(), pendingRemediationSource: z.enum(["verification", "review"]).optional(),
   pendingRemediationOwnerContinuation: z.boolean().optional(),

@@ -13,6 +13,8 @@ export interface GitHubPort {
   updateIssue?(issueNumber: number, input: { body: string }): Promise<void>;
   comment(issueNumber: number, body: string): Promise<CommentReference | void>;
   latestDecision(issueNumber: number, sinceIso?: string, requestId?: number): Promise<string | null>;
+  /** Single-window answer plus near-miss diagnosis (issue #31). */
+  inspectDecision(issueNumber: number, sinceIso?: string, requestId?: number): Promise<DecisionInspection>;
   /** Repository owner account type for the configured target (issue #30). */
   getRepositoryOwnerType(): Promise<RepositoryOwnerType>;
   findOpenPullRequestForIssue(issueNumber: number, expected?: PullRequestTarget): Promise<{ number: number; url: string } | null>;
@@ -87,30 +89,133 @@ interface PullShape {
  * decider-authored decision request, and only `/decision ` replies after that
  * anchor qualify (last one wins).
  */
+export type DecisionNearMissReason = "unrecognized-prefix" | "wrong-account" | "not-strictly-later";
+
+export interface DecisionNearMiss {
+  id?: number;
+  author: string;
+  createdAt: string;
+  reason: DecisionNearMissReason;
+}
+
+export interface DecisionInspection {
+  answer: string | null;
+  nearMiss: DecisionNearMiss | null;
+}
+
+function decisionWindow(
+  comments: IssueCommentShape[],
+  decider: string,
+  sinceIso?: string,
+  requestId?: number
+): { scoped: IssueCommentShape[]; threshold: number } {
+  // `since` filters UPDATED timestamps at GitHub. Edited historical comments
+  // must never replace the durable request boundary or replay an old answer.
+  const scoped = requestId !== undefined
+    ? comments.filter((comment) => comment.id !== undefined && comment.id >= requestId)
+    : [...comments];
+  // Anchor replies to the latest decider-authored decision request. This is more
+  // robust than relying only on local state timestamps: a process may refresh
+  // local metadata after the owner already replied from their phone.
+  const latestRequest = scoped
+    .filter((comment) => comment.user?.login === decider)
+    .filter((comment) => (comment.body ?? "").trim().toLowerCase().startsWith("## owner decision required"))
+    .at(-1);
+  const threshold = Math.max(Date.parse(latestRequest?.created_at ?? "") || 0, Date.parse(sinceIso ?? "") || 0);
+  return { scoped, threshold };
+}
+
+/**
+ * A `/decision`-like body is the trimmed, case-insensitive prefix `/decision`
+ * followed by end-of-body or a separator (space, colon, newline, tab, CR).
+ * Bare chatter never counts: only decision-like bodies can become a near-miss,
+ * so routine comments after the anchor stay silent. `/decisionary` is not
+ * decision-like.
+ */
+function isDecisionLikeBody(loweredTrimmedBody: string): boolean {
+  if (loweredTrimmedBody === "/decision") return true;
+  if (loweredTrimmedBody.startsWith("/decision ")) return true;
+  return ["/decision:", "/decision\n", "/decision\r", "/decision\t"].some((prefix) => loweredTrimmedBody.startsWith(prefix));
+}
+
+/**
+ * Pure near-miss diagnosis over an already-fetched comment window (issue #31).
+ * Uses the same request anchor and timestamp boundary as `selectDecisionComment`
+ * so acceptance semantics are unchanged: anything reported here is rejected
+ * today for exactly the reported reason. Returns one entry per rejected
+ * decision-like reply in comment order; callers report the most recent.
+ * No comment body content is returned, only metadata needed to identify
+ * the reply. Priority when several reasons apply: `not-strictly-later`
+ * first, then `wrong-account`, then `unrecognized-prefix`.
+ */
+export function describeDecisionNearMisses(
+  comments: IssueCommentShape[],
+  decider: string,
+  sinceIso?: string,
+  requestId?: number
+): DecisionNearMiss[] {
+  const { scoped, threshold } = decisionWindow(comments, decider, sinceIso, requestId);
+  const misses: DecisionNearMiss[] = [];
+  for (const comment of scoped) {
+    const trimmed = (comment.body ?? "").trim();
+    const lowered = trimmed.toLowerCase();
+    if (!isDecisionLikeBody(lowered)) continue;
+    const login = comment.user?.login;
+    const createdAt = comment.created_at ?? "";
+    const timestampOk = !threshold || Date.parse(createdAt) > threshold;
+    const accountOk = login === decider;
+    const prefixOk = lowered.startsWith("/decision ");
+    const answerOk = prefixOk && trimmed.slice("/decision ".length).trim().length > 0;
+    if (timestampOk && accountOk && prefixOk && answerOk) continue;
+    const reason: DecisionNearMissReason = !timestampOk
+      ? "not-strictly-later"
+      : !accountOk
+        ? "wrong-account"
+        : "unrecognized-prefix";
+    misses.push({
+      ...(comment.id !== undefined ? { id: comment.id } : {}),
+      author: diagnosticMetadata(login ?? "unknown", 100),
+      createdAt: diagnosticMetadata(createdAt, 40),
+      reason
+    });
+  }
+  return misses;
+}
+
+/**
+ * Single-line local operator diagnostic for a near-miss reply (issue #31).
+ * Contains only metadata (reason, author, id, timestamp): never comment body
+ * content. Acceptance semantics are unchanged; this only explains why the
+ * observed reply did not count.
+ */
+function diagnosticMetadata(value: string, limit: number): string {
+  return value.replace(/[^a-zA-Z0-9_.:@+-]/g, "?").slice(0, limit);
+}
+
+export function formatDecisionNearMiss(nearMiss: DecisionNearMiss, decider: string): string {
+  const identity = [
+    `reason: ${nearMiss.reason}`,
+    `author: @${diagnosticMetadata(nearMiss.author, 100)}`,
+    ...(nearMiss.id !== undefined ? [`id: ${nearMiss.id}`] : []),
+    ...(nearMiss.createdAt ? [`at: ${diagnosticMetadata(nearMiss.createdAt, 40)}`] : [])
+  ].join(", ");
+  return `Seen a decision-like reply that was not accepted (${identity}). Expected: a comment from @${decider} starting with \`/decision <answer>\` (literal space, nonempty answer), created strictly after the request. Editing can fix syntax; an old or same-second creation timestamp requires a new reply.`;
+}
+
 export function selectDecisionComment(
   comments: IssueCommentShape[],
   decider: string,
   sinceIso?: string,
   requestId?: number
 ): string | null {
-  // `since` filters UPDATED timestamps at GitHub. Edited historical comments
-  // must never replace the durable request boundary or replay an old answer.
-  if (requestId !== undefined) comments = comments.filter((comment) => comment.id !== undefined && comment.id >= requestId);
-  // Anchor replies to the latest decider-authored decision request. This is more
-  // robust than relying only on local state timestamps: a process may refresh
-  // local metadata after the owner already replied from their phone.
-  const latestRequest = comments
-    .filter((comment) => comment.user?.login === decider)
-    .filter((comment) => (comment.body ?? "").trim().toLowerCase().startsWith("## owner decision required"))
-    .at(-1);
-  const threshold = Math.max(Date.parse(latestRequest?.created_at ?? "") || 0, Date.parse(sinceIso ?? "") || 0);
+  const { scoped, threshold } = decisionWindow(comments, decider, sinceIso, requestId);
 
   // Strict `>` is deliberate: a reply whose creation timestamp is not
   // strictly later than the request anchor is never accepted for that
   // request, no matter how often the window is re-polled. Selection compares
   // immutable creation time, so editing the reply does not help either; the
   // owner must post a new reply with a strictly later creation timestamp.
-  const candidates = comments
+  const candidates = scoped
     .filter((comment) => comment.user?.login === decider)
     .filter((comment) => !threshold || Date.parse(comment.created_at ?? "") > threshold)
     .map((comment) => (comment.body ?? "").trim())
@@ -212,6 +317,25 @@ export class GitHubClient implements GitHubPort {
   }
 
   async latestDecision(issueNumber: number, sinceIso?: string, requestId?: number): Promise<string | null> {
+    return (await this.inspectDecision(issueNumber, sinceIso, requestId)).answer;
+  }
+
+  /**
+   * Single-window decision inspection (issue #31): one bounded fetch feeds
+   * both acceptance (`selectDecisionComment`) and near-miss diagnosis
+   * (`describeDecisionNearMisses`), so polling logs a diagnosis without a
+   * second GitHub read. Pagination, probe, retry and truncation semantics
+   * are identical to the former `latestDecision` path.
+   */
+  async inspectDecision(issueNumber: number, sinceIso?: string, requestId?: number): Promise<DecisionInspection> {
+    const comments = await this.fetchDecisionComments(issueNumber, sinceIso);
+    return {
+      answer: selectDecisionComment(comments, this.decisionOwner, sinceIso, requestId),
+      nearMiss: describeDecisionNearMisses(comments, this.decisionOwner, sinceIso, requestId).at(-1) ?? null
+    };
+  }
+
+  private async fetchDecisionComments(issueNumber: number, sinceIso?: string): Promise<IssueCommentShape[]> {
     const comments: IssueCommentShape[] = [];
     // The examined window is capped at maxPages x perPage. A full trailing
     // page is followed by one existence probe: an empty probe proves nothing
@@ -238,11 +362,11 @@ export class GitHubClient implements GitHubPort {
         if (data.length > 0) {
           throw new GitHubTruncatedError(`latestDecision #${issueNumber}`, comments.length, this.limits);
         }
-        return selectDecisionComment(comments, this.decisionOwner, sinceIso, requestId);
+        return comments;
       }
       comments.push(...data);
       if (data.length < this.limits.perPage) {
-        return selectDecisionComment(comments, this.decisionOwner, sinceIso, requestId);
+        return comments;
       }
     }
   }

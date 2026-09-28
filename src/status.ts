@@ -68,7 +68,10 @@ function reviewSummary(state: RunState): string {
 
 function decisionSummary(state: RunState): string {
   if (!state.pendingDecision) return state.ownerDecisions.length ? `${state.ownerDecisions.length} recorded` : "none pending";
-  return `${state.pendingDecision.category}: ${state.pendingDecision.question} (recommended: ${state.pendingDecision.recommendation})`;
+  const base = `${state.pendingDecision.category}: ${state.pendingDecision.question} (recommended: ${state.pendingDecision.recommendation})`;
+  const nearMiss = state.lastDecisionNearMiss;
+  if (!nearMiss) return `${base} — waiting, nothing seen yet`;
+  return `${base} — waiting, a reply was seen but not accepted (${nearMiss.reason}; author @${nearMiss.author})`;
 }
 
 function completedEvidence(state: RunState): string {
@@ -116,7 +119,10 @@ function retryHistory(state: RunState): string {
 
 function nextAction(state: RunState): string {
   if (state.state === "READY_TO_MERGE") return "Inspect the PR and merge it as the owner.";
-  if (state.state === "WAITING_FOR_OWNER") return "Answer the pending decision on GitHub, then run resume.";
+  if (state.state === "WAITING_FOR_OWNER") {
+    if (state.lastDecisionNearMiss) return `A reply was seen but not accepted (${state.lastDecisionNearMiss.reason}). Post a new \`/decision <answer>\` reply from the decider account, then run resume.`;
+    return "Answer the pending decision on GitHub, then run resume.";
+  }
   if (state.state === "BLOCKED") {
     const reason = state.blockedReason ?? "";
     if (/pre-flight (?:failed|still fails):[\s\S]*issue title contains forbidden internal attribution/i.test(reason)) {
