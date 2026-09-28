@@ -31,7 +31,8 @@ Better harness performance does **not** imply moving workflow authority into the
 3. [`03-verification-observability-and-evaluation.md`](03-verification-observability-and-evaluation.md) — objective verification, traces, failure attribution and evals.
 4. [`04-multi-agent-and-self-improving-harnesses.md`](04-multi-agent-and-self-improving-harnesses.md) — sub-agents, coordination and harness optimization.
 5. [`05-dev-orchestrator-implications.md`](05-dev-orchestrator-implications.md) — current alignment, gaps and candidate experiments.
-6. [`SOURCES.md`](SOURCES.md) — source map and suggested reading order.
+6. [`06-third-party-skills-opencode-integration.md`](06-third-party-skills-opencode-integration.md) — Trail of Bits skills → OpenCode import gaps and Dev Orchestrator pilot direction (research note; v0.0.4 planned work, finish v0.0.1 first).
+7. [`SOURCES.md`](SOURCES.md) — source map and suggested reading order.
 
 ## Confidence labels
 
