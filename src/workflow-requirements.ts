@@ -28,6 +28,9 @@ export function compileIssueExecutionPolicy(issueBody: string, config?: Pick<Orc
     if (issueValue === undefined) continue;
     const parsedIssue = parseValue(key, issueValue);
     if (parsedIssue === undefined) { provenance[key] = "conservative-default"; continue; }
+    // Exception documented in docs/ARCHITECTURE.md (issue #29): normalImplementationFlow
+    // is a work-type selector, not a safety gate, so the issue body may override the
+    // repository default in both directions.
     if (key === "normalImplementationFlow" || isAtLeastAsStrict(key, parsedIssue, requirements[key])) {
       requirements[key] = parsedIssue as never; provenance[key] = "issue-override";
     }
@@ -47,7 +50,9 @@ export function mergePolicyFloor(floor: IssueExecutionPolicy, candidate: IssueEx
   const provenance = { ...floor.provenance ?? conservativeProvenance() };
   let strengthened = false;
   for (const key of ALL_KEYS) {
-    if (isAtLeastAsStrict(key, candidate.requirements[key], floor.requirements[key])) {
+    // Same exception as compileIssueExecutionPolicy (issue #29): resume adopts the
+    // latest issue value for normalImplementationFlow instead of holding the floor.
+    if (key === "normalImplementationFlow" || isAtLeastAsStrict(key, candidate.requirements[key], floor.requirements[key])) {
       if (candidate.requirements[key] !== floor.requirements[key]) strengthened = true;
       requirements[key] = candidate.requirements[key] as never;
       provenance[key] = candidate.provenance?.[key] ?? provenance[key]!;
@@ -71,6 +76,8 @@ export function formatEffectivePolicy(policy: IssueExecutionPolicy): string { re
 
 export function findWorkflowPolicyWeakenings(originalBody: string, proposedBody: string): string[] {
   const original = parseWorkflowRequirements(originalBody), proposed = parseWorkflowRequirements(proposedBody), weakenings: string[] = [];
+  // normalImplementationFlow excluded by design (issue #29): bidirectional issue
+  // override is allowed because it selects work type, not safety-gate strength.
   for (const key of [...BOOLEAN_KEYS.filter((item) => item !== "normalImplementationFlow"), ...MODE_KEYS]) {
     if (!isAtLeastAsStrict(key, proposed[key], original[key])) weakenings.push(key);
   }

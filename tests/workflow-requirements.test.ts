@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compileIssueExecutionPolicy, mergePolicyFloor, parseIssueExecutionPolicy, parseWorkflowRequirements } from "../src/workflow-requirements.js";
+import { compileIssueExecutionPolicy, findWorkflowPolicyWeakenings, mergePolicyFloor, parseIssueExecutionPolicy, parseWorkflowRequirements } from "../src/workflow-requirements.js";
 
 describe("workflow requirements", () => {
   it("parses the real ROI Calculator workflow contract including emphasis and conditional wording", () => {
@@ -140,5 +140,64 @@ High
 
     expect(merged.policy.requirements.ownerDecisionFirst).toBe(true);
     expect(merged.strengthened).toBe(true);
+  });
+
+  it("allows an issue body to override normalImplementationFlow in both directions (issue #29)", () => {
+    const toResearch = compileIssueExecutionPolicy(`## Workflow requirements
+- Normal implementation flow: No
+`, { validation: [], workflowDefaults: { normalImplementationFlow: true } });
+    expect(toResearch.requirements.normalImplementationFlow).toBe(false);
+    expect(toResearch.provenance!.normalImplementationFlow).toBe("issue-override");
+
+    const toNormal = compileIssueExecutionPolicy(`## Workflow requirements
+- Normal implementation flow: Yes
+`, { validation: [], workflowDefaults: { normalImplementationFlow: false } });
+    expect(toNormal.requirements.normalImplementationFlow).toBe(true);
+    expect(toNormal.provenance!.normalImplementationFlow).toBe("issue-override");
+
+    const staysResearch = compileIssueExecutionPolicy("", { validation: [], workflowDefaults: { normalImplementationFlow: false } });
+    expect(staysResearch.requirements.normalImplementationFlow).toBe(false);
+    expect(staysResearch.provenance!.normalImplementationFlow).toBe("repository-default");
+  });
+
+  it("adopts the latest normalImplementationFlow value across resume (issue #29)", () => {
+    const floorNormal = compileIssueExecutionPolicy("", { validation: [], workflowDefaults: { normalImplementationFlow: true } });
+    const candidateResearch = compileIssueExecutionPolicy(`## Workflow requirements
+- Normal implementation flow: No
+`, { validation: [], workflowDefaults: { normalImplementationFlow: true } });
+    const toResearch = mergePolicyFloor(floorNormal, candidateResearch);
+    expect(toResearch.policy.requirements.normalImplementationFlow).toBe(false);
+    expect(toResearch.policy.provenance!.normalImplementationFlow).toBe("issue-override");
+    expect(toResearch.strengthened).toBe(true);
+
+    const floorResearch = compileIssueExecutionPolicy("", { validation: [], workflowDefaults: { normalImplementationFlow: false } });
+    const candidateNormal = compileIssueExecutionPolicy(`## Workflow requirements
+- Normal implementation flow: Yes
+`, { validation: [], workflowDefaults: { normalImplementationFlow: false } });
+    const toNormal = mergePolicyFloor(floorResearch, candidateNormal);
+    expect(toNormal.policy.requirements.normalImplementationFlow).toBe(true);
+    expect(toNormal.policy.provenance!.normalImplementationFlow).toBe("issue-override");
+    expect(toNormal.strengthened).toBe(true);
+  });
+
+  it("never reports normalImplementationFlow as a refinement weakening (issue #29)", () => {
+    const original = `## Workflow requirements
+- Normal implementation flow: Yes
+- Fresh independent review: Yes
+`;
+    const toResearch = `## Workflow requirements
+- Normal implementation flow: No
+- Fresh independent review: Yes
+`;
+    expect(findWorkflowPolicyWeakenings(original, toResearch)).toEqual([]);
+
+    const backToNormal = findWorkflowPolicyWeakenings(toResearch, original);
+    expect(backToNormal).toEqual([]);
+
+    const withWeakening = `## Workflow requirements
+- Normal implementation flow: No
+- Fresh independent review: No
+`;
+    expect(findWorkflowPolicyWeakenings(original, withWeakening)).toEqual(["freshIndependentReview"]);
   });
 });
