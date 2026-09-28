@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runProcess as execa } from "./process.js";
 import { assertRunning } from "./execution-scope.js";
-import { executionGitEnv } from "./git-env.js";
+import { executionChildEnv } from "./git-env.js";
 import { readBoundedFile } from "./bounded-file.js";
 import { HARNESS_OUTPUT_MAX_BYTES } from "./payloads.js";
 import { STATE_LIMITS } from "./state.js";
@@ -278,11 +278,9 @@ export class CodexCliHarness implements CodingHarness {
       args.push("-c", `model_reasoning_effort="${profile.reasoningEffort}"`);
       args.push("--output-schema", schemaPath, "--output-last-message", outputPath, prompt);
 
-      // The harness operates inside the validated worktree, but it must not
-      // inherit repository-selection overrides from the operator environment:
-      // any Git subprocess it spawns would otherwise observe a different
-      // repository. Identity/transport configuration is retained.
-      await execa("codex", args, { cwd, stdio: "inherit", env: executionGitEnv() });
+      // The harness can execute worktree code. Withhold control-plane
+      // credentials as well as poisoned repository-selection overrides.
+      await execa("codex", args, { cwd, stdio: "inherit", env: executionChildEnv() });
       assertRunning();
       // Bounded read before parsing: an excessive worker result becomes an
       // actionable overflow failure instead of unbounded memory use.
