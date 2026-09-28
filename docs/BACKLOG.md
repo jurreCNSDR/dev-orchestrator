@@ -79,7 +79,7 @@ Second hardening pass, from the pre-dogfooding audit of the merged v0.0.1 loop. 
 - [x] #26 — Align the deterministic verification output bound with real command output
 - [x] #40 — Fix Codex harness output-schema envelope for strict-schema API (blocks #27)
 - [x] #27 — Bound the coding-harness invocation with an explicit timeout
-- [ ] #29 — Resolve the normalImplementationFlow policy-floor exception
+- [x] #29 — Resolve the normalImplementationFlow policy-floor exception
 - [ ] #30 — Make the authoritative owner-decision account explicit
 - [ ] #31 — Make near-miss owner-decision replies self-diagnosing
 - [ ] #32 — Reject unknown run flags and validate state-file placement
