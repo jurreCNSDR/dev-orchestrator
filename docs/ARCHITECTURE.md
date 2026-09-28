@@ -474,7 +474,9 @@ The planner/implementer should inspect durable repository decisions first and av
 
 Ordinary reversible implementation choices do not involve the owner.
 
-For v0.0.1 owner decisions are requested/answered through GitHub. Only the repository-owner response matching the current decision request is authoritative.
+For v0.0.1 owner decisions are requested/answered through GitHub. Only the configured decider response matching the current decision request is authoritative.
+
+The decider is the `decisionOwner` login in `workflow.yml` when set, otherwise the repository owner segment (today's behavior for user-owned repositories). Organisation-owned targets must set `decisionOwner` to an authoritative human login: the organisation name can never match a human `/decision` reply, so preflight blocks without it instead of allowing a run that would deadlock at its first owner gate. An unresolvable decider, an unknown repository owner type, or a failed owner-type lookup also blocks before any write-capable work.
 
 The acknowledged request comment ID and server creation time are persisted as
 `pendingDecisionComment`. Decision reads use that stable time (with a one-second
@@ -743,7 +745,7 @@ A blocked handoff should explain:
 - Do not expose production credentials by default.
 - Never autonomously mutate production/deploy/merge in v0.0.1.
 - Planning/review remain read-only.
-- GitHub owner decisions are authenticated by repository ownership.
+- GitHub owner decisions are authenticated by the configured decider login (`decisionOwner`, defaulting to the repository owner segment).
 - Destructive Git operations are not part of normal workflow.
 - Repository/record path boundaries are enforced before preflight: the
   configured repository must be an existing Git worktree top level (not a

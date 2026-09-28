@@ -130,7 +130,7 @@ Refinement asks for your explicit `y` before updating the GitHub issue. It does 
 pnpm dev -- run 123 --watch --config workflow.yml
 ```
 
-Keep this terminal and machine running. `--watch` polls for owner answers if a material decision is needed. On the GitHub issue, reply **from the repository-owner account** with `/decision <your answer>` when requested. Without `--watch`, the run stops at the decision gate and you can continue it later.
+Keep this terminal and machine running. `--watch` polls for owner answers if a material decision is needed. On the GitHub issue, reply **from the configured decider account (`decisionOwner` in `workflow.yml`, defaulting to the repository owner)** with `/decision <your answer>` when requested. Organisation-owned repositories must set `decisionOwner` to your human login, otherwise preflight blocks before any write-capable work. Without `--watch`, the run stops at the decision gate and you can continue it later.
 
 Want the first unchecked issue in `docs/BACKLOG.md` instead? Use `pnpm dev -- run --backlog --watch --config workflow.yml`. It runs **one issue**, not the whole backlog. Either selection method still checks issue dependencies and preflight.
 

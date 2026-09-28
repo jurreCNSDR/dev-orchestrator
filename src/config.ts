@@ -29,6 +29,13 @@ const ConfigSchema = z.object({
   backlogPath: z.string().default("docs/BACKLOG.md"),
   changelogPath: z.string().default("docs/CHANGELOG.md"),
   baseBranch: z.string().default("main"),
+  /**
+   * Explicit authoritative owner-decision login (issue #30). Optional so
+   * existing user-owned configurations keep working: when absent the
+   * repository owner segment is the decider. Organisation-owned targets
+   * must set this to a human login; preflight blocks otherwise.
+   */
+  decisionOwner: z.string().trim().min(1).max(39).regex(/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/, "Invalid GitHub login for decisionOwner.").optional(),
   maxReviewCycles: z.number().int().min(0).max(5).default(2),
   maxVerificationRemediations: z.number().int().min(0).max(3).default(1),
   validation: z.array(CommandSpecSchema).max(100).default([
@@ -108,4 +115,22 @@ export async function loadConfig(path = "workflow.yml"): Promise<OrchestratorCon
   const raw = await readFile(resolve(path), "utf8");
   const parsed = YAML.parse(raw);
   return ConfigSchema.parse(parsed);
+}
+
+/** GitHub login shape shared by config validation and preflight diagnostics. */
+export function isValidDecisionOwnerLogin(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed.length >= 1 && trimmed.length <= 39 && /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/.test(trimmed);
+}
+
+/**
+ * Authoritative owner-decision login (issue #30): explicit `decisionOwner`
+ * when configured, otherwise the repository owner segment. Returns null when
+ * neither yields a usable login so preflight can fail closed.
+ */
+export function resolveDecisionOwner(config: Pick<OrchestratorConfig, "repository" | "decisionOwner">): string | null {
+  const explicit = config.decisionOwner?.trim();
+  if (explicit) return explicit;
+  const segment = config.repository.split("/")[0]?.trim();
+  return segment ? segment : null;
 }

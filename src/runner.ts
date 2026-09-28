@@ -2,6 +2,7 @@ import { access } from "node:fs/promises";
 import { join } from "node:path";
 import { ExecutionScope, assertRunning, assertSupportedPlatform, guardOperations, interruptibleSleep as sleep, withinExecution, RunCancelledError } from "./execution-scope.js";
 import type { OrchestratorConfig } from "./config.js";
+import { resolveDecisionOwner } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
 import { GitHubClient, GitHubRequestError, GitHubTruncatedError, DEFAULT_GITHUB_LIMITS, type GitHubIssue, type GitHubPort } from "./github.js";
 import { CodexCliHarness, type CodingHarness, DEFAULT_HARNESS_TIMEOUT_MS } from "./harness.js";
@@ -101,7 +102,7 @@ export class WorkflowRunner {
       applyRecords?: typeof applyFinalizationRecords;
     }
   ) {
-    this.github = guardOperations(dependencies?.github ?? new GitHubClient(config.repository, process.env.GITHUB_TOKEN, config.githubLimits));
+    this.github = guardOperations(dependencies?.github ?? new GitHubClient(config.repository, process.env.GITHUB_TOKEN, config.githubLimits, { decisionOwner: config.decisionOwner }));
     this.harness = guardOperations(dependencies?.harness ?? new CodexCliHarness({ timeoutMs: config.harnessLimits?.timeoutMs ?? DEFAULT_HARNESS_TIMEOUT_MS }));
     this.stateStore = guardOperations(dependencies?.stateStore ?? new StateStore(config.statePath));
     this.git = guardOperations({ ...productionGitOperations, ...dependencies?.git });
@@ -361,7 +362,7 @@ export class WorkflowRunner {
 
     if (state.state === "WAITING_FOR_OWNER") {
       const answer = await this.waitForDecision(state, options);
-      if (!answer) throw new Error("No owner `/decision ...` reply found on the issue yet.");
+      if (!answer) throw new Error(`No owner \`/decision ...\` reply found on the issue yet. Only @${resolveDecisionOwner(this.config) ?? "the configured decisionOwner"} can answer.`);
       state = await this.recordOwnerDecision(state, answer);
     }
 
@@ -1406,7 +1407,7 @@ export class WorkflowRunner {
         decision.options?.length ? `\n**Options:**\n${decision.options.map((option) => `- ${option}`).join("\n")}` : "",
         decision.recordIn?.length ? `\nIf accepted as durable, record in: ${decision.recordIn.join(", ")}` : "",
         "",
-        "Reply from the repository-owner account with `/decision <your answer>` to continue."
+        `Reply from @${resolveDecisionOwner(this.config) ?? "the configured decisionOwner"} with \`/decision <your answer>\` to continue.`
       ].filter(Boolean).join("\n")
     );
     if (!request) throw new GitHubRequestError("Owner request was not acknowledged with a comment identity. Inspect the GitHub request and start a fresh run; the owner gate remains closed.");
@@ -1439,7 +1440,7 @@ export class WorkflowRunner {
   }
 
   private async waitForDecision(state: RunState, options: RunnerOptions): Promise<string | null> {
-    console.log(`Waiting for repository-owner /decision reply on issue #${state.issueNumber}...`);
+    console.log(`Waiting for @${resolveDecisionOwner(this.config) ?? "the configured decisionOwner"} /decision reply on issue #${state.issueNumber}...`);
     const request = state.pendingDecisionComment;
     if (!request) throw new GitHubRequestError("Pending owner decision has no durable GitHub request identity (legacy or ambiguous comment write). Inspect the request and start a fresh run; implementation remains blocked.");
     // Reuse the durable request boundary, not local updatedAt or response time.

@@ -127,8 +127,10 @@ pnpm dev -- status --config workflow.yml
 pnpm dev -- resume --config workflow.yml
 ```
 
-When GitHub receives an owner-decision request, reply from the repository-owner
-account with `/decision <your answer>`. When a pull request reaches
+When GitHub receives an owner-decision request, reply from the configured
+decider account (`decisionOwner` in `workflow.yml`, defaulting to the
+repository owner) with `/decision <your answer>`. Organisation-owned
+repositories must set `decisionOwner` to a human login. When a pull request reaches
 `READY_TO_MERGE`, inspect its diff and CI as you normally would, then merge it
 yourself.
 
