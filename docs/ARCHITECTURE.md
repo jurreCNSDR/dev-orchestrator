@@ -492,6 +492,22 @@ An empty poll waits before retrying the same bounded request window, avoiding
 missed replies during an in-flight response or restart. Lookup failures leave
 the gate waiting; a pending decision cannot enter write-capable execution.
 
+One bounded comment fetch supplies both acceptance and near-miss diagnostics.
+Only `/decision`-like bodies count (the case-insensitive command followed by
+space, colon, newline, carriage return, tab or end-of-body); ordinary comments
+stay silent. When no answer is accepted, the latest rejected candidate is
+reported once per polling observation locally, with reason, bounded author,
+comment ID and creation timestamp, never the answer/body. Rejection reasons
+are timestamp not strictly later, wrong account, then unrecognized prefix, in
+that precedence. Acceptance still requires the trimmed, case-insensitive
+`/decision ` prefix and a nonempty answer. Editing syntax can help; editing
+cannot repair a creation-time rejection. No diagnostic is posted to GitHub.
+`lastDecisionNearMiss` persists only reason, author, comment ID and observation
+time, allowing offline `status` to distinguish nothing seen from a rejected
+reply. Repeated identical observations do not rewrite that metadata; a new
+gate or accepted answer clears it. Request identity and polling bounds do not
+change.
+
 Legacy pending decisions without an acknowledged comment identity, and requests
 whose POST response/state persistence was lost, stop for inspection rather than
 guessing an anchor or posting a duplicate request. The owner must inspect the

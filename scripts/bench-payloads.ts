@@ -221,6 +221,7 @@ class BenchGitHub implements GitHubPort {
     return { id: this.comments.length, createdAt: "2026-01-01T00:00:00Z" };
   }
   async latestDecision(): Promise<string | null> { return null; }
+  async inspectDecision(): Promise<{ answer: null; nearMiss: null }> { return { answer: null, nearMiss: null }; }
   async getRepositoryOwnerType(): Promise<RepositoryOwnerType> { return "User"; }
   async findOpenPullRequestForIssue(): Promise<{ number: number; url: string } | null> { return null; }
   async createPullRequest(): Promise<{ number: number; url: string }> {

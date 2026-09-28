@@ -33,7 +33,7 @@ const github: GitHubPort = {
     }
     throw new Error("fixture finished");
   },
-  comment: unexpected, createPullRequest: unexpected, latestDecision: async () => null, getRepositoryOwnerType: async () => "User" as const, findOpenPullRequestForIssue: async () => null
+  comment: unexpected, createPullRequest: unexpected, latestDecision: async () => null, inspectDecision: async () => ({ answer: null, nearMiss: null }), getRepositoryOwnerType: async () => "User" as const, findOpenPullRequestForIssue: async () => null
 };
 try {
   const runner = new WorkflowRunner(config, { github });

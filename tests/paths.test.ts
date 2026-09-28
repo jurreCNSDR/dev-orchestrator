@@ -237,6 +237,10 @@ describe("repository and record path boundaries", () => {
         githubCalls.push("latestDecision");
         return null;
       },
+      inspectDecision: async () => {
+        githubCalls.push("inspectDecision");
+        return { answer: null, nearMiss: null };
+      },
       getRepositoryOwnerType: async () => {
         githubCalls.push("getRepositoryOwnerType");
         return "User" as const;
@@ -482,6 +486,7 @@ function countingAdapters() {
       comments.push(body);
     },
     latestDecision: async () => null,
+    inspectDecision: async () => ({ answer: null, nearMiss: null }),
     getRepositoryOwnerType: async () => "User" as const,
     findOpenPullRequestForIssue: async () => null,
     createPullRequest: async () => ({ number: 1, url: "https://example.test/pulls/1" })
@@ -1252,6 +1257,7 @@ describe("git worktree identity", () => {
       getIssue: async (issueNumber: number) => ({ number: issueNumber, title: "Fixture", body: "", state: "open" }),
       comment: async () => {},
       latestDecision: async () => null,
+      inspectDecision: async () => ({ answer: null, nearMiss: null }),
       getRepositoryOwnerType: async () => "User" as const,
       findOpenPullRequestForIssue: async () => null,
       createPullRequest: async () => ({ number: 1, url: "https://example.test/pulls/1" })
@@ -1304,6 +1310,7 @@ describe("git worktree identity", () => {
       getIssue: async (issueNumber: number) => ({ number: issueNumber, title: "Fixture", body: "", state: "open" }),
       comment: async () => {},
       latestDecision: async () => null,
+      inspectDecision: async () => ({ answer: null, nearMiss: null }),
       getRepositoryOwnerType: async () => "User" as const,
       findOpenPullRequestForIssue: async () => null,
       createPullRequest: async () => ({ number: 1, url: "https://example.test/pulls/1" })

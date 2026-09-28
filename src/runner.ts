@@ -4,7 +4,7 @@ import { ExecutionScope, assertRunning, assertSupportedPlatform, guardOperations
 import type { OrchestratorConfig } from "./config.js";
 import { resolveDecisionOwner } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
-import { GitHubClient, GitHubRequestError, GitHubTruncatedError, DEFAULT_GITHUB_LIMITS, type GitHubIssue, type GitHubPort } from "./github.js";
+import { GitHubClient, GitHubRequestError, GitHubTruncatedError, DEFAULT_GITHUB_LIMITS, formatDecisionNearMiss, type DecisionNearMiss, type GitHubIssue, type GitHubPort } from "./github.js";
 import { CodexCliHarness, type CodingHarness, DEFAULT_HARNESS_TIMEOUT_MS } from "./harness.js";
 import { StateStore, STATE_LIMITS } from "./state.js";
 import {
@@ -361,9 +361,15 @@ export class WorkflowRunner {
     }
 
     if (state.state === "WAITING_FOR_OWNER") {
-      const answer = await this.waitForDecision(state, options);
-      if (!answer) throw new Error(`No owner \`/decision ...\` reply found on the issue yet. Only @${resolveDecisionOwner(this.config) ?? "the configured decisionOwner"} can answer.`);
-      state = await this.recordOwnerDecision(state, answer);
+      const gated = await this.waitForDecision(state, options);
+      state = gated.state;
+      if (!gated.answer) {
+        const hint = gated.nearMiss
+          ? ` ${formatDecisionNearMiss(gated.nearMiss, resolveDecisionOwner(this.config) ?? "the configured decisionOwner")}`
+          : "";
+        throw new Error(`No owner \`/decision ...\` reply found on the issue yet. Only @${resolveDecisionOwner(this.config) ?? "the configured decisionOwner"} can answer.${hint}`);
+      }
+      state = await this.recordOwnerDecision(state, gated.answer);
     }
 
     if (!state.plan) {
@@ -1391,7 +1397,7 @@ export class WorkflowRunner {
     // with no acknowledged comment identity still cannot resume automatically
     // (see the throw below and waitForDecision's identity requirement).
     const gateEntry = remediation?.preserveAdmission ? { pendingRemediationOwnerContinuation: true as const } : {};
-    state = { ...state, ...gateEntry, pendingDecision: decision, pendingDecisionComment: undefined, updatedAt: new Date().toISOString() };
+    state = { ...state, ...gateEntry, pendingDecision: decision, pendingDecisionComment: undefined, lastDecisionNearMiss: undefined, updatedAt: new Date().toISOString() };
     state = await this.stateStore.transition(state, "WAITING_FOR_OWNER");
     const request = await this.github.comment(
       issue.number,
@@ -1407,7 +1413,8 @@ export class WorkflowRunner {
         decision.options?.length ? `\n**Options:**\n${decision.options.map((option) => `- ${option}`).join("\n")}` : "",
         decision.recordIn?.length ? `\nIf accepted as durable, record in: ${decision.recordIn.join(", ")}` : "",
         "",
-        `Reply from @${resolveDecisionOwner(this.config) ?? "the configured decisionOwner"} with \`/decision <your answer>\` to continue.`
+        `Reply from @${resolveDecisionOwner(this.config) ?? "the configured decisionOwner"} with \`/decision <your answer>\` to continue.`,
+        `Expected syntax: \`/decision <your answer>\` (case-insensitive command, literal space before a nonempty answer). Reply from the account above in a comment created strictly after this request. \`/decision: yes\` and a newline immediately after \`/decision\` do not count. Editing can fix syntax, but cannot fix an old or same-second creation timestamp; post a new comment in that case.`
       ].filter(Boolean).join("\n")
     );
     if (!request) throw new GitHubRequestError("Owner request was not acknowledged with a comment identity. Inspect the GitHub request and start a fresh run; the owner gate remains closed.");
@@ -1415,8 +1422,9 @@ export class WorkflowRunner {
     await this.stateStore.save(state);
 
     if (!options.watch) return null;
-    const answer = await this.waitForDecision(state, options);
-    return answer ? this.recordOwnerDecision(state, answer) : null;
+    const gated = await this.waitForDecision(state, options);
+    state = gated.state;
+    return gated.answer ? this.recordOwnerDecision(state, gated.answer) : null;
   }
 
   private async recordOwnerDecision(state: RunState, answer: string): Promise<RunState> {
@@ -1432,6 +1440,7 @@ export class WorkflowRunner {
       ownerDecisions: [...state.ownerDecisions, decision],
       pendingDecision: undefined,
       pendingDecisionComment: undefined,
+      lastDecisionNearMiss: undefined,
       blockedReason: undefined,
       updatedAt: new Date().toISOString()
     };
@@ -1439,19 +1448,58 @@ export class WorkflowRunner {
     return updated;
   }
 
-  private async waitForDecision(state: RunState, options: RunnerOptions): Promise<string | null> {
+  /**
+   * Poll the owner gate through one shared inspection per observation
+   * (issue #31). An accepted answer resolves immediately. Otherwise the
+   * most recent rejected `/decision`-like reply is logged once per
+   * observation and persisted as `lastDecisionNearMiss` (metadata only,
+   * never body content) so `status` can distinguish "nothing seen" from
+   * "seen but not accepted". Acceptance semantics are unchanged. State
+   * writes happen only when the observed near-miss identity changes.
+   */
+  private async waitForDecision(state: RunState, options: RunnerOptions): Promise<{ answer: string | null; nearMiss: DecisionNearMiss | null; state: RunState }> {
     console.log(`Waiting for @${resolveDecisionOwner(this.config) ?? "the configured decisionOwner"} /decision reply on issue #${state.issueNumber}...`);
     const request = state.pendingDecisionComment;
     if (!request) throw new GitHubRequestError("Pending owner decision has no durable GitHub request identity (legacy or ambiguous comment write). Inspect the request and start a fresh run; implementation remains blocked.");
     // Reuse the durable request boundary, not local updatedAt or response time.
     // Keeping this bounded window stable avoids gaps, replay and clock-skew
     // guesses. One polling entry point avoids the duplicate resume/watch read.
+    let current = state;
     while (true) {
-      const decision = await this.github.latestDecision(state.issueNumber, request.createdAt, request.id);
-      if (decision) return decision;
-      if (!options.watch) return null;
+      const inspection = await this.github.inspectDecision(state.issueNumber, request.createdAt, request.id);
+      if (inspection.answer) return { answer: inspection.answer, nearMiss: null, state: current };
+      if (inspection.nearMiss) {
+        current = await this.persistDecisionNearMiss(current, inspection.nearMiss);
+        if (options.watch) {
+          console.log(formatDecisionNearMiss(inspection.nearMiss, resolveDecisionOwner(this.config) ?? "the configured decisionOwner"));
+        }
+        if (!options.watch) return { answer: null, nearMiss: inspection.nearMiss, state: current };
+      } else if (!options.watch) {
+        return { answer: null, nearMiss: null, state: current };
+      }
       await sleep((options.pollSeconds ?? 30) * 1000);
     }
+  }
+
+  /**
+   * Persist a near-miss observation only when its identity changes, so
+   * repeated polls of an unchanged window log without churning the state
+   * file. Identity is reason + author + comment id.
+   */
+  private async persistDecisionNearMiss(state: RunState, nearMiss: DecisionNearMiss): Promise<RunState> {
+    if (sameDecisionNearMiss(state.lastDecisionNearMiss ?? null, nearMiss)) return state;
+    const updated: RunState = {
+      ...state,
+      lastDecisionNearMiss: {
+        reason: nearMiss.reason,
+        author: nearMiss.author,
+        ...(nearMiss.id !== undefined ? { commentId: nearMiss.id } : {}),
+        observedAt: new Date().toISOString()
+      },
+      updatedAt: new Date().toISOString()
+    };
+    await this.stateStore.save(updated);
+    return updated;
   }
 
   /**
@@ -1692,6 +1740,21 @@ function branchName(issueNumber: number, title: string): string {
     .replace(/^-|-$/g, "")
     .slice(0, 48);
   return `issue/${issueNumber}-${slug}`;
+}
+
+/**
+ * Near-miss identity for write-throttling
+ * (issue #31). Compares reason + author + comment id only; timestamps and
+ * body content never participate.
+ */
+function sameDecisionNearMiss(
+  left: { reason: string; author: string; id?: number; commentId?: number } | null | undefined,
+  right: { reason: string; author: string; id?: number; commentId?: number } | null | undefined
+): boolean {
+  if (!left || !right) return false;
+  return left.reason === right.reason
+    && left.author === right.author
+    && (left.id ?? left.commentId) === (right.id ?? right.commentId);
 }
 
 function verificationFailures(result: RunState["verification"]): ReviewFinding[] {

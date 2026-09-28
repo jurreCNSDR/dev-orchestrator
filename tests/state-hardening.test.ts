@@ -19,6 +19,19 @@ function completed(): RunState {
   return { ...value, state: "READY_TO_MERGE", worktreePath: "/tmp/worktree", baseSha: "b".repeat(40), implementationSha: sha, verificationSha: sha, reviewedSha: sha, finalSha: "c".repeat(40), plan: { status: "READY", plan: [], risks: [], affectedAreas: [], verificationPlan: [] }, execution: { status: "COMPLETED", summary: "done", validation: [], risks: [] }, verification: { passed: true, checks: [] }, reviews: [{ kind: "independent", commitSha: sha, createdAt: value.createdAt, result: { verdict: "PASS", findings: [] } }], pullRequest: { number: 1, url: "https://example.test/pull/1" } };
 }
 describe("durable state validation", () => {
+  it("roundtrips bounded near-miss metadata and rejects malformed diagnostic state", async () => {
+    const store = await fixture();
+    const nearMiss = { reason: "wrong-account" as const, author: "other", commentId: 5652060783, observedAt: state().createdAt };
+    await store.save({ ...state(), lastDecisionNearMiss: nearMiss });
+    expect((await store.load())?.lastDecisionNearMiss).toEqual(nearMiss);
+    for (const override of [
+      { reason: "unknown" }, { author: "x".repeat(101) }, { author: "bad\nlogin" },
+      { commentId: -1 }, { commentId: Number.MAX_SAFE_INTEGER + 1 }, { observedAt: "invalid" }, { body: "private answer" }
+    ]) {
+      await fs.writeFile(store.statePath, JSON.stringify({ ...state(), lastDecisionNearMiss: { ...nearMiss, ...override } }));
+      await expect(store.load()).rejects.toThrow("invalid");
+    }
+  });
   it("preserves the decision identity while bounding diagnostics and rejecting invalid anchors", async () => {
     const store = await fixture();
     const value: RunState = { ...state(), state: "WAITING_FOR_OWNER", pendingDecision: { category: "scope", question: "Proceed?", recommendation: "Wait", durability: "issue-only" }, pendingDecisionComment: { id: 5652060783, createdAt: "2026-09-13T07:53:13Z" }, lastGitHubFailure: "x".repeat(20_000) };

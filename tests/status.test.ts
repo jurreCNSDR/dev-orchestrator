@@ -62,6 +62,19 @@ describe("run status formatter", () => {
     expect(output).toContain("Which convention should be used?");
     expect(output).toContain("recommended: Use the existing convention.");
     expect(output).toContain("Answer the pending decision on GitHub, then run resume.");
+    expect(output).toContain("waiting, nothing seen yet");
+  });
+
+  it("shows the persisted rejected reply while the gate is pending", () => {
+    const value = state({
+      state: "WAITING_FOR_OWNER",
+      pendingDecision: { category: "scope", question: "Proceed?", recommendation: "Wait", durability: "issue-only" },
+      lastDecisionNearMiss: { reason: "wrong-account", author: "other", commentId: 4, observedAt: "2026-01-01T00:00:00Z" }
+    });
+    const output = formatRunStatus(value);
+    expect(output).toContain("waiting, a reply was seen but not accepted (wrong-account; author @other)");
+    expect(output).toContain("`/decision <answer>`");
+    expect(output).not.toContain("nothing seen");
   });
 
   it("makes blocked handoffs explicit", () => {
