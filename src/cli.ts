@@ -57,7 +57,7 @@ async function main(): Promise<void> {
     const config = await loadConfig(configPath);
     // Validation and the normalized summary are owned by refineIssue itself.
     await refineIssue(config, refineTarget!, {
-      github: new GitHubClient(config.repository, process.env.GITHUB_TOKEN, config.githubLimits),
+      github: new GitHubClient(config.repository, process.env.GITHUB_TOKEN, config.githubLimits, { decisionOwner: config.decisionOwner }),
       harness: new CodexCliHarness({ timeoutMs: config.harnessLimits?.timeoutMs ?? DEFAULT_HARNESS_TIMEOUT_MS })
     });
     return;
@@ -68,7 +68,7 @@ async function main(): Promise<void> {
     if (issueNumber === undefined) throw new Error("policy requires exactly one issue number.");
     const config = await loadConfig(configPath);
     console.log(`Resolved repository paths:\n${formatResolvedPaths(await normalizeConfigPaths(config))}`);
-    const issue = await new GitHubClient(config.repository, process.env.GITHUB_TOKEN, config.githubLimits).getIssue(issueNumber);
+    const issue = await new GitHubClient(config.repository, process.env.GITHUB_TOKEN, config.githubLimits, { decisionOwner: config.decisionOwner }).getIssue(issueNumber);
     const policy = compileIssueExecutionPolicy(issue.body, config);
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(policy)}`);
     return;

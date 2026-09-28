@@ -84,7 +84,7 @@ Then run the chosen issue:
 pnpm dev -- run 11 --watch --config workflow.yml
 ```
 
-Keep that terminal running if you want it to wait for owner decisions. If it asks a question on the GitHub issue, reply from the **repository-owner account** with `/decision <your answer>`. The implementation happens in a separate worktree; the original ROI Calculator checkout is the clean base, not the implementation workspace.
+Keep that terminal running if you want it to wait for owner decisions. If it asks a question on the GitHub issue, reply from the **configured decider account (`decisionOwner`, defaulting to the repository owner)** with `/decision <your answer>`. The implementation happens in a separate worktree; the original ROI Calculator checkout is the clean base, not the implementation workspace.
 
 If you deliberately want the first unchecked backlog issue instead of an explicit number, use `pnpm dev -- run --backlog --watch --config workflow.yml`. This selects **one** issue; it does not run the backlog unattended.
 

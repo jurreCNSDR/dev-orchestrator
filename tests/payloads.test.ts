@@ -1039,6 +1039,7 @@ class PayloadFakeGitHub implements GitHubPort {
     return { id: this.comments.length, createdAt: "2026-01-01T00:00:00Z" };
   }
   async latestDecision(): Promise<string | null> { return null; }
+  async getRepositoryOwnerType(): Promise<"User"> { return "User"; }
   async findOpenPullRequestForIssue(): Promise<{ number: number; url: string } | null> { return null; }
   async createPullRequest(): Promise<{ number: number; url: string }> {
     const pr = { number: 101, url: "https://example.test/pulls/101" };

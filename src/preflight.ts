@@ -2,6 +2,7 @@ import { hasBacklogRow } from "./backlog.js";
 import { findPublicHistoryViolation } from "./public-history.js";
 import { runBoundedCommand } from "./command-runner.js";
 import { assertRunning } from "./execution-scope.js";
+import { isValidDecisionOwnerLogin, resolveDecisionOwner } from "./config.js";
 import type { OrchestratorConfig } from "./config.js";
 import type { GitHubIssue, GitHubPort } from "./github.js";
 import type { GitPin } from "./git-env.js";
@@ -28,6 +29,35 @@ export async function runPreflight(input: {
 
   if (input.issue.state !== "open") {
     blockers.push(`Issue #${input.issue.number} is ${input.issue.state}, not open.`);
+  }
+
+  // Authoritative owner-decision account (issue #30). An organisation name
+  // can never match a human `/decision` reply, so a run without an explicit
+  // decider would deadlock at its first owner gate. Fail closed here.
+  const explicitDecider = input.config.decisionOwner?.trim() || undefined;
+  if (explicitDecider !== undefined && !isValidDecisionOwnerLogin(explicitDecider)) {
+    blockers.push(`Configured decisionOwner "${input.config.decisionOwner}" is not a valid GitHub login. Set decisionOwner to the authoritative human login (for example decisionOwner: your-github-username) in workflow.yml.`);
+  } else {
+    const decider = resolveDecisionOwner(input.config);
+    if (!decider || !isValidDecisionOwnerLogin(decider)) {
+      blockers.push(`Owner-decision account cannot be established for ${input.config.repository}. Set decisionOwner to the authoritative human login (for example decisionOwner: your-github-username) in workflow.yml instead of allowing a run that would deadlock at its first owner gate.`);
+    } else if (explicitDecider) {
+      evidence.push(`Owner-decision account: @${decider} (configured decisionOwner).`);
+    } else {
+      try {
+        const ownerType = await input.github.getRepositoryOwnerType();
+        if (ownerType === "Organization") {
+          blockers.push(`Target repository ${input.config.repository} is organisation-owned, so the repository owner segment "@${decider}" can never match a human "/decision" reply. Set decisionOwner to the authoritative human login (for example decisionOwner: your-github-username) in workflow.yml before running.`);
+        } else if (ownerType === "User") {
+          evidence.push(`Owner-decision account: @${decider} (repository owner).`);
+        } else {
+          blockers.push(`Owner-decision account cannot be established for ${input.config.repository} (repository owner type is unknown). Set decisionOwner to the authoritative human login (for example decisionOwner: your-github-username) in workflow.yml.`);
+        }
+      } catch (error) {
+        assertRunning();
+        blockers.push(`Could not establish the owner-decision account for ${input.config.repository}: ${error instanceof Error ? error.message : String(error)} Set decisionOwner explicitly or retry once GitHub is reachable.`);
+      }
+    }
   }
 
   try {

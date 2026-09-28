@@ -13,6 +13,8 @@ export interface GitHubPort {
   updateIssue?(issueNumber: number, input: { body: string }): Promise<void>;
   comment(issueNumber: number, body: string): Promise<CommentReference | void>;
   latestDecision(issueNumber: number, sinceIso?: string, requestId?: number): Promise<string | null>;
+  /** Repository owner account type for the configured target (issue #30). */
+  getRepositoryOwnerType(): Promise<RepositoryOwnerType>;
   findOpenPullRequestForIssue(issueNumber: number, expected?: PullRequestTarget): Promise<{ number: number; url: string } | null>;
   createPullRequest(input: {
     title: string;
@@ -24,6 +26,9 @@ export interface GitHubPort {
 
 export interface CommentReference { id: number; createdAt: string }
 export interface PullRequestTarget { head: string; base: string }
+
+/** Account type of the configured repository owner (issue #30). */
+export type RepositoryOwnerType = "User" | "Organization" | "Other";
 
 /** Safe, bounded diagnostic: never persist Octokit's raw response/body/headers. */
 export class GitHubRequestError extends Error {}
@@ -78,24 +83,24 @@ interface PullShape {
 /**
  * Pure owner-decision selection over an already-fetched comment window.
  * Kept separate from pagination so the filtering semantics stay unit-testable:
- * only the repository-owner account counts, replies anchor to the latest
- * owner-authored decision request, and only `/decision ` replies after that
+ * only the authoritative decider account counts, replies anchor to the latest
+ * decider-authored decision request, and only `/decision ` replies after that
  * anchor qualify (last one wins).
  */
 export function selectDecisionComment(
   comments: IssueCommentShape[],
-  owner: string,
+  decider: string,
   sinceIso?: string,
   requestId?: number
 ): string | null {
   // `since` filters UPDATED timestamps at GitHub. Edited historical comments
   // must never replace the durable request boundary or replay an old answer.
   if (requestId !== undefined) comments = comments.filter((comment) => comment.id !== undefined && comment.id >= requestId);
-  // Anchor replies to the latest owner-authored decision request. This is more
+  // Anchor replies to the latest decider-authored decision request. This is more
   // robust than relying only on local state timestamps: a process may refresh
   // local metadata after the owner already replied from their phone.
   const latestRequest = comments
-    .filter((comment) => comment.user?.login === owner)
+    .filter((comment) => comment.user?.login === decider)
     .filter((comment) => (comment.body ?? "").trim().toLowerCase().startsWith("## owner decision required"))
     .at(-1);
   const threshold = Math.max(Date.parse(latestRequest?.created_at ?? "") || 0, Date.parse(sinceIso ?? "") || 0);
@@ -106,7 +111,7 @@ export function selectDecisionComment(
   // immutable creation time, so editing the reply does not help either; the
   // owner must post a new reply with a strictly later creation timestamp.
   const candidates = comments
-    .filter((comment) => comment.user?.login === owner)
+    .filter((comment) => comment.user?.login === decider)
     .filter((comment) => !threshold || Date.parse(comment.created_at ?? "") > threshold)
     .map((comment) => (comment.body ?? "").trim())
     .filter((body) => body.toLowerCase().startsWith("/decision "));
@@ -133,6 +138,8 @@ export class GitHubClient implements GitHubPort {
   private readonly octokit: Octokit;
   private readonly owner: string;
   private readonly repo: string;
+  /** Authoritative owner-decision login (issue #30): explicit config or repo owner. */
+  readonly decisionOwner: string;
   private readonly limits: GitHubLimits;
   private readonly sleep: (ms: number) => Promise<void>;
 
@@ -140,13 +147,18 @@ export class GitHubClient implements GitHubPort {
     repository: string,
     token = process.env.GITHUB_TOKEN,
     limits?: Partial<GitHubLimits>,
-    dependencies?: { octokit?: Octokit; sleep?: (ms: number) => Promise<void> }
+    dependencies?: { octokit?: Octokit; sleep?: (ms: number) => Promise<void>; decisionOwner?: string }
   ) {
     if (!token) throw new Error("GITHUB_TOKEN is required.");
     const [owner, repo] = repository.split("/");
     if (!owner || !repo) throw new Error(`Invalid repository: ${repository}`);
     this.owner = owner;
     this.repo = repo;
+    const decider = dependencies?.decisionOwner?.trim() || owner;
+    if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/.test(decider)) {
+      throw new Error(`Invalid owner-decision account: ${decider}. Set decisionOwner to a valid GitHub login.`);
+    }
+    this.decisionOwner = decider;
     this.octokit = dependencies?.octokit ?? new Octokit({ auth: token });
     this.limits = { ...DEFAULT_GITHUB_LIMITS, ...limits };
     for (const [key, min, max] of [["perPage", 1, 100], ["maxPages", 1, 10], ["maxRetries", 0, 5], ["baseDelayMs", 0, 30_000]] as const) {
@@ -226,13 +238,33 @@ export class GitHubClient implements GitHubPort {
         if (data.length > 0) {
           throw new GitHubTruncatedError(`latestDecision #${issueNumber}`, comments.length, this.limits);
         }
-        return selectDecisionComment(comments, this.owner, sinceIso, requestId);
+        return selectDecisionComment(comments, this.decisionOwner, sinceIso, requestId);
       }
       comments.push(...data);
       if (data.length < this.limits.perPage) {
-        return selectDecisionComment(comments, this.owner, sinceIso, requestId);
+        return selectDecisionComment(comments, this.decisionOwner, sinceIso, requestId);
       }
     }
+  }
+
+  /**
+   * Account type of the configured repository owner (issue #30). Used by
+   * preflight to fail closed when an organisation-owned target has no
+   * explicit `decisionOwner`: the organisation name can never match a human
+   * `/decision` reply, so the run would deadlock at its first owner gate.
+   */
+  async getRepositoryOwnerType(): Promise<RepositoryOwnerType> {
+    const { data } = await this.withRetry("getRepositoryOwnerType", () =>
+      this.octokit.repos.get({
+        owner: this.owner,
+        repo: this.repo,
+        request: this.requestOptions()
+      })
+    );
+    const type = (data as { owner?: { type?: unknown } } | null)?.owner?.type;
+    if (type === "Organization") return "Organization";
+    if (type === "User") return "User";
+    return "Other";
   }
 
   async findOpenPullRequestForIssue(issueNumber: number, expected?: PullRequestTarget): Promise<{ number: number; url: string } | null> {

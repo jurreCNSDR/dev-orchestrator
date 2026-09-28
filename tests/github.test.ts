@@ -48,7 +48,8 @@ class StubOctokit {
 
   constructor(
     private readonly commentItems: CommentStub[] = [],
-    private readonly pullItems: PullStub[] = []
+    private readonly pullItems: PullStub[] = [],
+    private ownerType: string = "User"
   ) {}
 
   fail(method: string, errors: unknown[]): void {
@@ -112,16 +113,26 @@ class StubOctokit {
       throw this.nextFailure("create") ?? new Error("not stubbed");
     }
   };
+
+  repos = {
+    get: async (): Promise<{ data: { owner: { type: string } } }> => {
+      this.calls.push({ method: "repos.get", params: {} });
+      const failure = this.nextFailure("repos.get");
+      if (failure !== undefined) throw failure;
+      return { data: { owner: { type: this.ownerType } } };
+    }
+  };
 }
 
 function requestError(status: number, message: string): Error {
   return Object.assign(new Error(message), { status });
 }
 
-function client(stub: StubOctokit, limits?: { perPage?: number; maxPages?: number; maxRetries?: number; baseDelayMs?: number }): GitHubClient {
+function client(stub: StubOctokit, limits?: { perPage?: number; maxPages?: number; maxRetries?: number; baseDelayMs?: number }, decisionOwner?: string): GitHubClient {
   return new GitHubClient(`${OWNER}/repo`, "test-token", { baseDelayMs: 0, ...limits }, {
     octokit: stub as unknown as Octokit,
-    sleep: async () => undefined
+    sleep: async () => undefined,
+    ...(decisionOwner ? { decisionOwner } : {})
   });
 }
 
@@ -475,5 +486,57 @@ describe("githubLimits configuration", () => {
       );
       await expect(loadConfig(bad)).rejects.toThrow();
     }
+  });
+});
+
+describe("authoritative owner-decision account (issue #30)", () => {
+  it("defaults to the repository owner for user-owned repositories", async () => {
+    const stub = new StubOctokit([
+      comment(OWNER, "## Owner decision required", "2026-01-01T00:01:00.000Z"),
+      comment(OWNER, "/decision approve", "2026-01-01T00:02:00.000Z")
+    ]);
+    const api = client(stub);
+    expect(api.decisionOwner).toBe(OWNER);
+    expect(await api.latestDecision(13)).toBe("approve");
+    expect(await api.getRepositoryOwnerType()).toBe("User");
+  });
+
+  it("accepts only the configured decider on organisation-owned repositories", async () => {
+    const comments = [
+      comment("some-org", "## Owner decision required", "2026-01-01T00:01:00.000Z"),
+      comment("some-org", "/decision org says go", "2026-01-01T00:02:00.000Z"),
+      comment("human-decider", "/decision human says go", "2026-01-01T00:03:00.000Z"),
+      comment("intruder", "/decision hacked", "2026-01-01T00:04:00.000Z")
+    ];
+    expect(selectDecisionComment(comments, "human-decider")).toBe("human says go");
+    expect(selectDecisionComment(comments, "some-org")).toBe("org says go");
+    const stub = new StubOctokit(comments, [], "Organization");
+    const api = client(stub, undefined, "human-decider");
+    expect(api.decisionOwner).toBe("human-decider");
+    expect(await api.latestDecision(13)).toBe("human says go");
+    expect(await api.getRepositoryOwnerType()).toBe("Organization");
+  });
+
+  it("rejects an invalid configured decider instead of deadlocking later", () => {
+    const stub = new StubOctokit();
+    expect(() => client(stub, undefined, "-not-a-login-")).toThrow("Invalid owner-decision account");
+    expect(() => client(stub, undefined, "")).not.toThrow();
+  });
+
+  it("maps unknown owner types to Other and surfaces lookup failures", async () => {
+    expect(await client(new StubOctokit([], [], "Bot")).getRepositoryOwnerType()).toBe("Other");
+    const stub = new StubOctokit();
+    stub.fail("repos.get", [requestError(502, "Bad gateway"), requestError(502, "Bad gateway"), requestError(502, "Bad gateway"), requestError(502, "Bad gateway")]);
+    await expect(client(stub).getRepositoryOwnerType()).rejects.toThrow("failed after");
+  });
+
+  it("parses an explicit decisionOwner and rejects invalid logins", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orchestrator-decision-owner-"));
+    const path = join(root, "workflow.yml");
+    await writeFile(path, ["repository: some-org/repo", "repositoryPath: /tmp/repo", "decisionOwner: human-decider"].join("\n"), "utf8");
+    expect((await loadConfig(path)).decisionOwner).toBe("human-decider");
+    const invalid = join(root, "invalid.yml");
+    await writeFile(invalid, ["repository: owner/repo", "repositoryPath: /tmp/repo", "decisionOwner: '-bad-'"].join("\n"), "utf8");
+    await expect(loadConfig(invalid)).rejects.toThrow();
   });
 });

@@ -833,6 +833,14 @@ class FakeGitHub implements GitHubPort {
     return this.decision;
   }
 
+  ownerType: "User" | "Organization" | "Other" = "User";
+  ownerTypeError?: Error;
+
+  async getRepositoryOwnerType(): Promise<"User" | "Organization" | "Other"> {
+    if (this.ownerTypeError) throw this.ownerTypeError;
+    return this.ownerType;
+  }
+
   async findOpenPullRequestForIssue(_issueNumber: number, target?: PullRequestTarget): Promise<{ number: number; url: string } | null> {
     if (target) {
       this.publicationTargets.push(target);

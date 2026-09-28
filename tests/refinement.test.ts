@@ -88,6 +88,7 @@ class FakeGitHub implements GitHubPort {
   }
   async comment(): Promise<void> {}
   async latestDecision(): Promise<string | null> { return null; }
+  async getRepositoryOwnerType(): Promise<"User"> { return "User"; }
   async findOpenPullRequestForIssue(): Promise<null> { return null; }
   async createPullRequest(): Promise<{ number: number; url: string }> {
     throw new Error("not used");
