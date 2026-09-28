@@ -29,6 +29,30 @@ const SCRUB_EXACT = [
 const SCRUB_PREFIXES = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"] as const;
 
 /**
+ * Credentials withheld from coding-harness and configured-command children.
+ * These processes can execute code from the target worktree (including scripts
+ * edited by the harness), so neither owner-authored verification commands nor
+ * read-only harness stages are a credential boundary. Keep this list explicit:
+ * broad suffix matching would also remove credentials needed by the harness.
+ * This is not a sandbox; files, credential helpers and the network remain
+ * accessible to children.
+ */
+const CHILD_CREDENTIAL_KEYS = [
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITHUB_ENTERPRISE_TOKEN",
+  "GH_ENTERPRISE_TOKEN",
+  "NPM_TOKEN",
+  "NODE_AUTH_TOKEN",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_SECURITY_TOKEN",
+  "AZURE_CLIENT_SECRET",
+  "GOOGLE_API_KEY"
+] as const;
+
+/**
  * Exact scrub contract (repository selection only, not a sandbox): removes
  * the repository-selection/index/object overrides in SCRUB_EXACT, the
  * GIT_CONFIG_COUNT/GIT_CONFIG_PARAMETERS overrides, and the per-index
@@ -68,6 +92,13 @@ export function discoveryGitEnv(): NodeJS.ProcessEnv {
  */
 export function executionGitEnv(): NodeJS.ProcessEnv {
   return scrubRepositorySelection(process.env);
+}
+
+/** Shared environment for the harness and preflight/verification commands. */
+export function executionChildEnv(): NodeJS.ProcessEnv {
+  const cleaned = scrubRepositorySelection(process.env);
+  for (const key of CHILD_CREDENTIAL_KEYS) delete cleaned[key];
+  return cleaned;
 }
 
 /**

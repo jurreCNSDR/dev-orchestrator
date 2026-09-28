@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { runBoundedCommand } from "../src/command-runner.js";
-import { executionGitEnv, type GitPin } from "../src/git-env.js";
+import { executionChildEnv, executionGitEnv, type GitPin } from "../src/git-env.js";
 import { commitAll, createIssueWorktree, headSha, workingTreeFiles } from "../src/git.js";
 import { CodexCliHarness } from "../src/harness.js";
 
@@ -63,6 +63,12 @@ async function withPoisonedEnv(env: NodeJS.ProcessEnv, work: () => Promise<void>
 
 const LIMITS = { timeoutMs: 30_000, maxOutputBytes: 64 * 1024 };
 const SENTINEL_KEY = "DEV_ORCHESTRATOR_ENV_SENTINEL";
+const CREDENTIAL_KEYS = [
+  "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ENTERPRISE_TOKEN",
+  "NPM_TOKEN", "NODE_AUTH_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN", "AZURE_CLIENT_SECRET", "GOOGLE_API_KEY"
+];
+const syntheticCredentials = Object.fromEntries(CREDENTIAL_KEYS.map((key) => [key, `fixture-${key}`]));
 
 describe("execution environment scrub contract", () => {
   it("removes exactly the repository-selection overrides and retains operator configuration", async () => {
@@ -109,6 +115,48 @@ describe("execution environment scrub contract", () => {
         expect(scrubbed["GIT_CONFIG_GLOBAL"]).toBe("/tmp/retained-global");
       }
     );
+  });
+
+  it("withholds credential variables only from the child profile without mutating the parent or Git profile", async () => {
+    await withPoisonedEnv({ ...syntheticCredentials, GIT_DIR: "/tmp/poison/.git", GIT_CONFIG_GLOBAL: "/tmp/retained-global", [SENTINEL_KEY]: "retained" }, async () => {
+      const child = executionChildEnv();
+      for (const key of CREDENTIAL_KEYS) {
+        expect(child[key], key).toBeUndefined();
+        expect(process.env[key], key).toBe(`fixture-${key}`);
+      }
+      expect(child.GIT_DIR).toBeUndefined();
+      expect(child.GIT_CONFIG_GLOBAL).toBe("/tmp/retained-global");
+      expect(child[SENTINEL_KEY]).toBe("retained");
+      expect(executionGitEnv().GITHUB_TOKEN).toBe("fixture-GITHUB_TOKEN");
+    });
+  });
+
+  it("verification child cannot observe any denylisted credential", async () => {
+    const root = await temporaryRoot();
+    const script = [
+      "const assert = require('node:assert/strict');",
+      `for (const key of ${JSON.stringify(CREDENTIAL_KEYS)}) assert.equal(process.env[key], undefined, key + ' leaked');`,
+      "assert.equal(process.env.GIT_DIR, undefined);",
+      "assert.equal(process.env.GIT_CONFIG_KEY_0, undefined);",
+      "assert.equal(process.env.GIT_AUTHOR_NAME, 'Fixture Author');",
+      "assert.equal(process.env.GIT_SSH_COMMAND, 'ssh -F /dev/null');",
+      "assert.equal(process.env.GIT_CONFIG_GLOBAL, '/tmp/retained-global');",
+      `assert.equal(process.env[${JSON.stringify(SENTINEL_KEY)}], 'retained');`,
+      "console.log('credentials-withheld');"
+    ].join("\n");
+    await withPoisonedEnv({
+      ...syntheticCredentials,
+      GIT_DIR: "/tmp/poison/.git",
+      GIT_CONFIG_KEY_0: "core.worktree",
+      GIT_AUTHOR_NAME: "Fixture Author",
+      GIT_SSH_COMMAND: "ssh -F /dev/null",
+      GIT_CONFIG_GLOBAL: "/tmp/retained-global",
+      [SENTINEL_KEY]: "retained"
+    }, async () => {
+      const result = await runBoundedCommand([process.execPath, "-e", script], root, LIMITS);
+      expect(result.passed).toBe(true);
+      expect(result.output).toContain("credentials-withheld");
+    });
   });
 
   it("bounded commands execute successfully without inheriting repository-selection overrides", async () => {
@@ -174,7 +222,7 @@ describe("execution environment scrub contract", () => {
     const bin = join(root, "bin");
     await mkdir(bin, { recursive: true });
     const captureFile = join(root, "codex-env.json");
-    // Fake `codex` executable: captures the exact spawn environment and
+    // Fake `codex` executable: captures only selected environment keys and
     // working directory, then satisfies the structured-output contract with
     // a valid plan document so the harness completes successfully.
     const fakeCodex = [
@@ -183,7 +231,8 @@ describe("execution environment scrub contract", () => {
       "const args = process.argv.slice(2);",
       "const out = args[args.indexOf('--output-last-message') + 1];",
       "if (!out) { console.error('missing --output-last-message'); process.exit(2); }",
-      "fs.writeFileSync(process.env.FAKE_CODEX_CAPTURE, JSON.stringify({ env: process.env, cwd: process.cwd() }));",
+      `const keys = ${JSON.stringify([...CREDENTIAL_KEYS, "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", SENTINEL_KEY, "GIT_AUTHOR_NAME", "GIT_SSH_COMMAND"])};`,
+      "fs.writeFileSync(process.env.FAKE_CODEX_CAPTURE, JSON.stringify({ env: Object.fromEntries(keys.map(key => [key, process.env[key] ?? null])), cwd: process.cwd() }));",
       "fs.writeFileSync(out, JSON.stringify({ status: 'READY', plan: ['Fixture plan.'], affectedAreas: ['fixture'], risks: [], verificationPlan: [] }));"
     ].join("\n");
     const fakePath = join(bin, "codex");
@@ -201,6 +250,9 @@ describe("execution environment scrub contract", () => {
           GIT_CONFIG_COUNT: "1",
           GIT_CONFIG_KEY_0: "core.worktree",
           GIT_CONFIG_VALUE_0: victim,
+          ...syntheticCredentials,
+          GIT_AUTHOR_NAME: "Fixture Author",
+          GIT_SSH_COMMAND: "ssh -F /dev/null",
           [SENTINEL_KEY]: "retained"
         },
         async () => {
@@ -220,9 +272,12 @@ describe("execution environment scrub contract", () => {
     const captured = JSON.parse(await readFile(captureFile, "utf8")) as { env: NodeJS.ProcessEnv; cwd: string };
     expect(captured.cwd).toBe(await realpath(repositoryPath));
     for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"]) {
-      expect(captured.env[key], key).toBeUndefined();
+      expect(captured.env[key], key).toBeNull();
     }
+    for (const key of CREDENTIAL_KEYS) expect(captured.env[key], key).toBeNull();
     expect(captured.env[SENTINEL_KEY]).toBe("retained");
+    expect(captured.env.GIT_AUTHOR_NAME).toBe("Fixture Author");
+    expect(captured.env.GIT_SSH_COMMAND).toBe("ssh -F /dev/null");
   });
 
   it("bound reads and commits ignore a swapped .git pointer file", async () => {

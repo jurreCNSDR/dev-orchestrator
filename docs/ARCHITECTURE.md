@@ -486,6 +486,14 @@ recovery, and start a fresh run before further execution.
 
 Configured shell commands execute directly. Exit status/output is evidence.
 
+The command definitions are owner-authored, but verification runs after the
+harness has written the worktree: scripts, tests and dependencies it executes
+may now be model-authored. Preflight and verification commands therefore are
+not a credential-trust boundary. Their child environment uses the same
+explicit credential denylist as the harness (in `src/git-env.ts`). GitHub API
+authentication remains in-process; orchestrator-owned Git keeps operator
+transport configuration for push.
+
 A normal target repository may use:
 
 ```text
@@ -705,6 +713,15 @@ A blocked handoff should explain:
 
 - Never commit/log secrets.
 - Keep credentials out of model prompts whenever possible.
+- Harness and configured-command children share a credential-filtered environment:
+  `src/git-env.ts` explicitly denies GitHub (`GITHUB_TOKEN`, `GH_TOKEN`,
+  `GITHUB_ENTERPRISE_TOKEN`, `GH_ENTERPRISE_TOKEN`), package registry
+  (`NPM_TOKEN`, `NODE_AUTH_TOKEN`), AWS (`AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_SECURITY_TOKEN`),
+  `AZURE_CLIENT_SECRET`, and `GOOGLE_API_KEY`. This denylist protects against
+  inherited environment credentials; it does not sandbox file access,
+  credential helpers or network access. Other credentials require separate
+  handling before running untrusted worktree code.
 - Do not expose production credentials by default.
 - Never autonomously mutate production/deploy/merge in v0.0.1.
 - Planning/review remain read-only.
@@ -733,11 +750,11 @@ A blocked handoff should explain:
    created but failed to validate is rolled back (registration, branch and
    directory removed). Standard `locked` and `prunable` worktree-list fields
    are accepted; unknown fields still fail closed.
-   Harness and configured preflight/verification commands run with the same
-   scrubbed environment, but their descendant Git invocations do not
+   Harness and configured preflight/verification commands additionally use
+   the shared credential denylist above; their descendant Git invocations do not
    automatically inherit the orchestrator's binding, and retained
    non-scrubbed configuration (such as system/global Git config) can still
-   affect them. Scrubbing removes repository-selection overrides only; it is
+   affect them. Repository-selection scrubbing and credential filtering are
    not a filesystem sandbox. Resume compares
   the re-resolved configuration against the paths persisted at creation and
   rejects locally with the checkpoint byte-identical on mismatch; runs without
