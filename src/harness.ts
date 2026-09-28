@@ -31,13 +31,23 @@ const byteCapped = (maxBytes: number = STATE_LIMITS.string) =>
 const cappedStrings = (maxBytes: number = STATE_LIMITS.string) =>
   z.array(byteCapped(maxBytes)).max(STATE_LIMITS.collection);
 
+/**
+ * Strict-schema wire tolerance: the Codex strict validator requires every
+ * `properties` key to appear in `required`, so optional fields are emitted
+ * as nullable (`type: ["T", "null"]`) on the wire. Accept that `null` here
+ * and normalize to `undefined` so the validated contract is unchanged (Zod
+ * remains authoritative; no validated result contains `null`).
+ */
+const nullToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
+  z.preprocess((value) => (value === null ? undefined : value), schema.optional());
+
 const DecisionSchema = z.object({
   category: z.enum(["product", "architecture", "security", "data", "billing", "infrastructure", "scope", "environment", "irreversible"]),
   question: byteCapped().pipe(z.string().min(1)),
   recommendation: byteCapped(),
-  options: z.array(byteCapped()).max(20).optional(),
+  options: nullToUndefined(z.array(byteCapped()).max(20)),
   durability: z.enum(["issue-only", "durable"]),
-  recordIn: z.array(byteCapped().pipe(z.string().min(1))).max(20).optional()
+  recordIn: nullToUndefined(z.array(byteCapped().pipe(z.string().min(1))).max(20))
 });
 
 const PlanSchema = z.object({
@@ -46,7 +56,7 @@ const PlanSchema = z.object({
   affectedAreas: cappedStrings(),
   risks: cappedStrings(),
   verificationPlan: cappedStrings(),
-  decision: DecisionSchema.optional()
+  decision: nullToUndefined(DecisionSchema)
 }).superRefine((value, ctx) => {
   if (value.status === "NEEDS_OWNER" && !value.decision) {
     ctx.addIssue({ code: "custom", message: "NEEDS_OWNER requires decision" });
@@ -58,8 +68,8 @@ const FindingSchema = z.object({
   title: byteCapped(),
   evidence: byteCapped(),
   requirement: byteCapped(),
-  suggestedFix: byteCapped().optional(),
-  material: z.boolean().optional()
+  suggestedFix: nullToUndefined(byteCapped()),
+  material: nullToUndefined(z.boolean())
 });
 
 const ReviewSchema = z.object({
@@ -72,12 +82,12 @@ const ExecutionSchema = z.object({
   summary: byteCapped(),
   validation: cappedStrings(),
   risks: cappedStrings(),
-  decision: DecisionSchema.optional(),
-  scopeChange: z.object({
+  decision: nullToUndefined(DecisionSchema),
+  scopeChange: nullToUndefined(z.object({
     reason: byteCapped(),
     requiredChange: byteCapped(),
     recommendation: byteCapped()
-  }).optional()
+  }))
 }).superRefine((value, ctx) => {
   if (value.status === "NEEDS_OWNER" && !value.decision) {
     ctx.addIssue({ code: "custom", message: "NEEDS_OWNER requires decision" });
@@ -96,11 +106,11 @@ const RefinementSchema = z.object({
   proposedBody: z.string().min(1).refine((value) => Buffer.byteLength(value) <= 256 * 1024, "Proposed body exceeds 262144 bytes"),
   questions: z.array(z.object({ question: byteCapped().pipe(z.string().min(1)), recommendation: byteCapped().pipe(z.string().min(1)) })).max(STATE_LIMITS.collection),
   evidence: z.array(byteCapped().pipe(z.string().min(1))).max(STATE_LIMITS.collection),
-  splitRecommendation: z.object({
+  splitRecommendation: nullToUndefined(z.object({
     rationale: byteCapped().pipe(z.string().min(1)),
     proposedSlices: z.array(byteCapped().pipe(z.string().min(1))).min(1).max(STATE_LIMITS.collection),
-    prerequisites: z.array(byteCapped().pipe(z.string().min(1))).max(STATE_LIMITS.collection).optional()
-  }).optional()
+    prerequisites: nullToUndefined(z.array(byteCapped().pipe(z.string().min(1))).max(STATE_LIMITS.collection))
+  }))
 }).superRefine((value, ctx) => {
   const requiredSections = [
     "Phase", "Goal", "Why now", "Relevant repo docs", "Acceptance criteria",
@@ -272,7 +282,7 @@ export class CodexCliHarness implements CodingHarness {
     const outputPath = join(dir, "output.json");
 
     try {
-      await writeFile(schemaPath, JSON.stringify(outputEnvelopeSchema), "utf8");
+      await writeFile(schemaPath, JSON.stringify(strictOutputSchemaForStage(stage)), "utf8");
       const args = ["exec", "--sandbox", sandbox];
       if (profile.model) args.push("--model", profile.model);
       args.push("-c", `model_reasoning_effort="${profile.reasoningEffort}"`);
@@ -294,10 +304,157 @@ export class CodexCliHarness implements CodingHarness {
   }
 }
 
-// Codex enforces a JSON object envelope; Zod remains the authoritative runtime
-// validator for each workflow stage. This keeps V1 independent of a schema
-// conversion package while still rejecting malformed stage outputs.
-const outputEnvelopeSchema = {
+// Strict-schema wire format for `codex exec --output-schema`.
+// Verified against codex-cli 0.156.1 (see preflight `codex --version` note in
+// workflow.example.yml): the API requires `additionalProperties: false` on
+// every object and every `properties` key in `required`. Optional workflow
+// fields are therefore emitted as nullable (`type: ["T", "null"]`) and still
+// required. Zod above remains the authoritative runtime validator and
+// normalizes wire `null` back to `undefined`; no validated contract changes.
+const strictString = { type: "string" } as const;
+const strictStringArray = { type: "array", items: { type: "string" } } as const;
+const nullableString = { type: ["string", "null"] } as const;
+const nullableStringArray = { type: ["array", "null"], items: { type: "string" } } as const;
+const nullableBoolean = { type: ["boolean", "null"] } as const;
+
+const strictDecisionWire = {
+  type: ["object", "null"],
+  properties: {
+    category: {
+      type: "string",
+      enum: ["product", "architecture", "security", "data", "billing", "infrastructure", "scope", "environment", "irreversible"]
+    },
+    question: strictString,
+    recommendation: strictString,
+    options: nullableStringArray,
+    durability: { type: "string", enum: ["issue-only", "durable"] },
+    recordIn: nullableStringArray
+  },
+  required: ["category", "question", "recommendation", "options", "durability", "recordIn"],
+  additionalProperties: false
+} as const;
+
+const strictFindingWire = {
   type: "object",
-  additionalProperties: true
-};
+  properties: {
+    severity: { type: "string", enum: ["BLOCKER", "DEFECT", "FOLLOW_UP"] },
+    title: strictString,
+    evidence: strictString,
+    requirement: strictString,
+    suggestedFix: nullableString,
+    material: nullableBoolean
+  },
+  required: ["severity", "title", "evidence", "requirement", "suggestedFix", "material"],
+  additionalProperties: false
+} as const;
+
+const strictScopeChangeWire = {
+  type: ["object", "null"],
+  properties: {
+    reason: strictString,
+    requiredChange: strictString,
+    recommendation: strictString
+  },
+  required: ["reason", "requiredChange", "recommendation"],
+  additionalProperties: false
+} as const;
+
+const strictSplitRecommendationWire = {
+  type: ["object", "null"],
+  properties: {
+    rationale: strictString,
+    proposedSlices: strictStringArray,
+    prerequisites: nullableStringArray
+  },
+  required: ["rationale", "proposedSlices", "prerequisites"],
+  additionalProperties: false
+} as const;
+
+const strictQuestionWire = {
+  type: "object",
+  properties: {
+    question: strictString,
+    recommendation: strictString
+  },
+  required: ["question", "recommendation"],
+  additionalProperties: false
+} as const;
+
+const STRICT_STAGE_SCHEMAS = {
+  plan: {
+    type: "object",
+    properties: {
+      status: { type: "string", enum: ["READY", "NEEDS_OWNER"] },
+      plan: strictStringArray,
+      affectedAreas: strictStringArray,
+      risks: strictStringArray,
+      verificationPlan: strictStringArray,
+      decision: strictDecisionWire
+    },
+    required: ["status", "plan", "affectedAreas", "risks", "verificationPlan", "decision"],
+    additionalProperties: false
+  },
+  implement: {
+    type: "object",
+    properties: {
+      status: { type: "string", enum: ["COMPLETED", "NEEDS_OWNER", "BLOCKED"] },
+      summary: strictString,
+      validation: strictStringArray,
+      risks: strictStringArray,
+      decision: strictDecisionWire,
+      scopeChange: strictScopeChangeWire
+    },
+    required: ["status", "summary", "validation", "risks", "decision", "scopeChange"],
+    additionalProperties: false
+  },
+  remediate: {
+    type: "object",
+    properties: {
+      status: { type: "string", enum: ["COMPLETED", "NEEDS_OWNER", "BLOCKED"] },
+      summary: strictString,
+      validation: strictStringArray,
+      risks: strictStringArray,
+      decision: strictDecisionWire,
+      scopeChange: strictScopeChangeWire
+    },
+    required: ["status", "summary", "validation", "risks", "decision", "scopeChange"],
+    additionalProperties: false
+  },
+  review: {
+    type: "object",
+    properties: {
+      verdict: { type: "string", enum: ["PASS", "FAIL"] },
+      findings: { type: "array", items: strictFindingWire }
+    },
+    required: ["verdict", "findings"],
+    additionalProperties: false
+  },
+  verify: {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: ["browser", "migration", "external-service"] },
+      passed: { type: "boolean" },
+      evidence: strictStringArray,
+      findings: { type: "array", items: strictFindingWire }
+    },
+    required: ["kind", "passed", "evidence", "findings"],
+    additionalProperties: false
+  },
+  refine: {
+    type: "object",
+    properties: {
+      status: { type: "string", enum: ["READY", "NEEDS_OWNER", "SPLIT_RECOMMENDED"] },
+      proposedBody: strictString,
+      questions: { type: "array", items: strictQuestionWire },
+      evidence: strictStringArray,
+      splitRecommendation: strictSplitRecommendationWire
+    },
+    required: ["status", "proposedBody", "questions", "evidence", "splitRecommendation"],
+    additionalProperties: false
+  }
+} as const;
+
+/** Strict wire schema emitted to `--output-schema` for a harness stage. */
+export function strictOutputSchemaForStage(stage: HarnessStage): unknown {
+  return STRICT_STAGE_SCHEMAS[stage];
+}

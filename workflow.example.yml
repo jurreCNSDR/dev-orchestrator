@@ -42,6 +42,9 @@ preflight:
     - GITHUB_TOKEN
   commands:
     - git --version
+    # Strict-schema envelope verified against codex-cli 0.156.1 (issue #40).
+    # Preflight records `codex --version` output as evidence; it does not
+    # enforce a minimum version.
     - codex --version
 
 # Applied to combined stdout/stderr in preflight and deterministic verification.
