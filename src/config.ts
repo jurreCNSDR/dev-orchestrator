@@ -4,6 +4,7 @@ import YAML from "yaml";
 import { z } from "zod";
 import { CommandSpecSchema } from "./command-runner.js";
 import { MIN_OUTPUT_BYTES } from "./process.js";
+import { DEFAULT_HARNESS_TIMEOUT_MS, MAX_HARNESS_TIMEOUT_MS } from "./harness.js";
 import { DEFAULT_GITHUB_LIMITS, type GitHubLimits } from "./github.js";
 import { DEFAULT_PAYLOAD_LIMITS, DURABLE_STRING_BYTES } from "./payloads.js";
 
@@ -45,6 +46,9 @@ const ConfigSchema = z.object({
     timeoutMs: z.number().int().positive().max(600_000).default(120_000),
     maxOutputBytes: z.number().int().min(MIN_OUTPUT_BYTES).max(10 * 1024 * 1024).default(1024 * 1024)
   }).default({ timeoutMs: 120_000, maxOutputBytes: 1024 * 1024 }),
+  harnessLimits: z.object({
+    timeoutMs: z.number().int().positive().max(MAX_HARNESS_TIMEOUT_MS).default(DEFAULT_HARNESS_TIMEOUT_MS)
+  }).default({ timeoutMs: DEFAULT_HARNESS_TIMEOUT_MS }),
   githubLimits: z.object({
     perPage: z.number().int().min(1).max(100).default(DEFAULT_GITHUB_LIMITS.perPage),
     maxPages: z.number().int().min(1).max(10).default(DEFAULT_GITHUB_LIMITS.maxPages),
@@ -77,9 +81,10 @@ const ConfigSchema = z.object({
   }).default({})
 });
 
-export type OrchestratorConfig = Omit<z.infer<typeof ConfigSchema>, "statePath" | "commandLimits" | "githubLimits" | "payloadLimits"> & {
+export type OrchestratorConfig = Omit<z.infer<typeof ConfigSchema>, "statePath" | "commandLimits" | "harnessLimits" | "githubLimits" | "payloadLimits"> & {
   statePath?: string;
   commandLimits?: { timeoutMs: number; maxOutputBytes: number };
+  harnessLimits?: { timeoutMs: number };
   githubLimits?: GitHubLimits;
   payloadLimits?: {
     issueBodyBytes: number;

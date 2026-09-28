@@ -62,6 +62,16 @@ commandLimits:
   timeoutMs: 120000
   maxOutputBytes: 1048576
 
+# Bound every coding-harness invocation in time (#27). The harness is the
+# longest-running, least predictable subprocess; without a bound a hung or
+# input-waiting worker stalls the run while holding the active-run lock.
+# The default is generous for real planning/implementation work. A timeout
+# accepts no result and passes no gate: read-only stages block cleanly,
+# write-capable stages route through the rejected-write path with the durable
+# pre-call SHA boundary. Timeouts are never retried automatically.
+harnessLimits:
+  timeoutMs: 1800000
+
 # Lookups fetch at most maxPages + 1 pages (the last is an existence probe).
 # Decision polls use the persisted request ID/time, never a moving local clock.
 # Safe reads retry at most maxRetries times, respecting server cooldowns, with

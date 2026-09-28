@@ -4,7 +4,7 @@ import { ExecutionScope, assertRunning, assertSupportedPlatform, guardOperations
 import type { OrchestratorConfig } from "./config.js";
 import { getNextBacklogItem } from "./backlog.js";
 import { GitHubClient, GitHubRequestError, GitHubTruncatedError, DEFAULT_GITHUB_LIMITS, type GitHubIssue, type GitHubPort } from "./github.js";
-import { CodexCliHarness, type CodingHarness } from "./harness.js";
+import { CodexCliHarness, type CodingHarness, DEFAULT_HARNESS_TIMEOUT_MS } from "./harness.js";
 import { StateStore, STATE_LIMITS } from "./state.js";
 import {
   CHANGED_FILES_MAX_BYTES,
@@ -56,7 +56,7 @@ import {
   resolvePayloadLimits,
   type PayloadLimits,
 } from "./payloads.js";
-import { HarnessOutputMissingError, HarnessOutputOverflowError, HarnessOutputParseError } from "./harness.js";
+import { HarnessOutputMissingError, HarnessOutputOverflowError, HarnessOutputParseError, HarnessTimeoutError } from "./harness.js";
 import { assertPublicHistoryClean } from "./public-history.js";
 import { ZodError } from "zod";
 import type {
@@ -102,7 +102,7 @@ export class WorkflowRunner {
     }
   ) {
     this.github = guardOperations(dependencies?.github ?? new GitHubClient(config.repository, process.env.GITHUB_TOKEN, config.githubLimits));
-    this.harness = guardOperations(dependencies?.harness ?? new CodexCliHarness());
+    this.harness = guardOperations(dependencies?.harness ?? new CodexCliHarness({ timeoutMs: config.harnessLimits?.timeoutMs ?? DEFAULT_HARNESS_TIMEOUT_MS }));
     this.stateStore = guardOperations(dependencies?.stateStore ?? new StateStore(config.statePath));
     this.git = guardOperations({ ...productionGitOperations, ...dependencies?.git });
     this.verify = dependencies?.verify ?? runVerification;
@@ -150,6 +150,7 @@ export class WorkflowRunner {
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(policy)}`);
     console.log(`GitHub API bounds: ${formatGitHubLimits(this.config.githubLimits)}`);
     console.log(`Payload bounds: ${formatPayloadLimits(this.payloadLimits())}`);
+    console.log(`Harness bounds: ${formatHarnessLimits(this.harnessTimeoutMs())}`);
     const now = new Date().toISOString();
     let state: RunState = {
       schemaVersion: 1,
@@ -274,6 +275,7 @@ export class WorkflowRunner {
     console.log(`Effective workflow policy for #${issue.number}:\n${formatEffectivePolicy(state.policy)}`);
     console.log(`GitHub API bounds: ${formatGitHubLimits(this.config.githubLimits)}`);
     console.log(`Payload bounds: ${formatPayloadLimits(this.payloadLimits())}`);
+    console.log(`Harness bounds: ${formatHarnessLimits(this.harnessTimeoutMs())}`);
     await this.stateStore.save(state);
     console.log(`Recovered workflow status:\n${formatRunStatus(state, this.payloadLimits().statusBytes)}`);
 
@@ -393,6 +395,10 @@ export class WorkflowRunner {
         this.profile("plan", state)
       );
     } catch (error) {
+      if (isHarnessTimeout(error)) {
+        await this.block(state, issue, `Harness plan timed out (${errorMessage(error)}). No plan was accepted.`);
+        return;
+      }
       if (isHarnessOutputFailure(error)) {
         await this.block(state, issue, `Harness plan output was rejected (${errorMessage(error)}). No plan was accepted.`);
         return;
@@ -582,6 +588,14 @@ export class WorkflowRunner {
           this.profile("implement", state)
         );
       } catch (error) {
+        if (isHarnessTimeout(error)) {
+          await this.blockOnRejectedWrite(state, issue, {
+            stage: "implementation",
+            reason: `Harness implementation timed out (${errorMessage(error)}). No execution result was accepted.`,
+            headBefore: implementHeadBefore,
+          });
+          return null;
+        }
         if (isHarnessOutputFailure(error)) {
           await this.blockOnRejectedWrite(state, issue, {
             stage: "implementation",
@@ -733,6 +747,14 @@ export class WorkflowRunner {
         this.profile("remediate", state)
       );
     } catch (error) {
+      if (isHarnessTimeout(error)) {
+        await this.blockOnRejectedWrite(state, issue, {
+          stage: "remediation",
+          reason: `Harness remediation timed out (${errorMessage(error)}). No remediation result was accepted.`,
+          headBefore: remediateHeadBefore,
+        });
+        return null;
+      }
       if (isHarnessOutputFailure(error)) {
         await this.blockOnRejectedWrite(state, issue, {
           stage: "remediation",
@@ -857,6 +879,14 @@ export class WorkflowRunner {
             this.profile(modelRoleForVerification(kind), state)
           );
         } catch (error) {
+          if (isHarnessTimeout(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} verification timed out (${errorMessage(error)}). No verification result was accepted.`);
+            return null;
+          }
           if (isHarnessOutputFailure(error)) {
             if (!(await this.git.isRepositoryClean(pin))) {
               await this.block(state, issue, `${kind} verification modified tracked/untracked non-ignored files. Verification stages are not allowed to mutate the proposed implementation.`);
@@ -1009,6 +1039,14 @@ export class WorkflowRunner {
             this.profile(kind === "security" ? "security-review" : "independent-review", state)
           );
         } catch (error) {
+          if (isHarnessTimeout(error)) {
+            if (!(await this.git.isRepositoryClean(pin))) {
+              await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
+              return null;
+            }
+            await this.block(state, issue, `Harness ${kind} review timed out (${errorMessage(error)}). No review verdict was accepted.`);
+            return null;
+          }
           if (isHarnessOutputFailure(error)) {
             if (!(await this.git.isRepositoryClean(pin))) {
               await this.block(state, issue, `${kind} review changed the worktree. Reviews must be independent and read-only.`);
@@ -1467,6 +1505,10 @@ export class WorkflowRunner {
     return this.config.commandLimits?.maxOutputBytes ?? defaultCommandLimits.maxOutputBytes;
   }
 
+  private harnessTimeoutMs(): number {
+    return this.config.harnessLimits?.timeoutMs ?? DEFAULT_HARNESS_TIMEOUT_MS;
+  }
+
   private async block(state: RunState, issue: Pick<GitHubIssue, "number">, reason: string, options: { notify?: boolean } = {}): Promise<RunState> {    const blocked = await this.stateStore.transition({ ...state, blockedReason: reason }, "BLOCKED");
     // Bound the external diagnostic independently of the durable copy: the
     // saved state keeps up to STATE_LIMITS.string bytes, but the GitHub
@@ -1638,6 +1680,10 @@ function formatPayloadLimits(limits: PayloadLimits): string {
   return `issue ${limits.issueBodyBytes}B, diff ${limits.diffBytes}B, prompt ${limits.promptBytes}B, finding ${limits.findingBytes}B, decision ${limits.decisionBytes}B, status ${limits.statusBytes}B, history ${limits.publicHistoryBytes}B`;
 }
 
+function formatHarnessLimits(timeoutMs: number): string {
+  return `timeout ${timeoutMs}ms`;
+}
+
 function branchName(issueNumber: number, title: string): string {
   const slug = title
     .toLowerCase()
@@ -1793,4 +1839,14 @@ function isHarnessOutputFailure(error: unknown): error is HarnessOutputOverflowE
  */
 function isHarnessOutputMissing(error: unknown): error is HarnessOutputMissingError {
   return error instanceof HarnessOutputMissingError;
+}
+
+/**
+ * Harness timeout (#27): the worker exceeded its time bound. No result was
+ * accepted and no gate was passed. Read-only stages block cleanly;
+ * write-capable stages route through the rejected-write path with the
+ * durable pre-call SHA boundary. Never auto-retried.
+ */
+function isHarnessTimeout(error: unknown): error is HarnessTimeoutError {
+  return error instanceof HarnessTimeoutError;
 }

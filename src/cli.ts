@@ -7,7 +7,7 @@ import { parseRunArguments } from "./cli-args.js";
 import { parseCorrectedSummary } from "./cli-args.js";
 import { parseRefineArguments } from "./cli-args.js";
 import { GitHubClient } from "./github.js";
-import { CodexCliHarness } from "./harness.js";
+import { CodexCliHarness, DEFAULT_HARNESS_TIMEOUT_MS } from "./harness.js";
 import { refineIssue } from "./refinement.js";
 import { compileIssueExecutionPolicy, formatEffectivePolicy } from "./workflow-requirements.js";
 import { formatRunStatus } from "./status.js";
@@ -58,7 +58,7 @@ async function main(): Promise<void> {
     // Validation and the normalized summary are owned by refineIssue itself.
     await refineIssue(config, refineTarget!, {
       github: new GitHubClient(config.repository, process.env.GITHUB_TOKEN, config.githubLimits),
-      harness: new CodexCliHarness()
+      harness: new CodexCliHarness({ timeoutMs: config.harnessLimits?.timeoutMs ?? DEFAULT_HARNESS_TIMEOUT_MS })
     });
     return;
   }

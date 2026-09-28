@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { execa } from "execa";
 import { afterEach, describe, expect, it } from "vitest";
 import { WorkflowRunner } from "../src/runner.js";
+import { HarnessTimeoutError } from "../src/harness.js";
 import { applyFinalizationRecords } from "../src/finalize.js";
 import { runVerification } from "../src/verify.js";
 import { StateStore } from "../src/state.js";
@@ -738,6 +739,59 @@ describe("workflow integration", () => {
     expect(harness.calls).toHaveLength(callsBefore);
     expect(github.createdPullRequests).toHaveLength(1);
   });
+
+  it("blocks cleanly on a read-only harness timeout without SHA recovery", async () => {
+    const fixture = await createFixture();
+    fixture.config.validation = [[process.execPath, "-e", "process.exit(0)"]];
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness({ planTimeoutOnce: true });
+    const github = new FakeGitHub(fixture.issue);
+
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore }).runNext();
+    const state = await stateStore.load();
+
+    expect(state?.state).toBe("BLOCKED");
+    expect(state?.blockedReason).toMatch(/timed out/i);
+    expect(state?.rejectedWrite).toBeUndefined();
+    expect(state?.plan).toBeUndefined();
+    expect(harness.calls).toEqual(["plan"]);
+    expect(github.createdPullRequests).toEqual([]);
+  });
+
+  it("routes a write-capable harness timeout through rejected-write recovery", async () => {
+    const fixture = await createFixture();
+    fixture.config.validation = [[process.execPath, "-e", "process.exit(0)"]];
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness({ implementTimeoutOnce: true });
+    const github = new FakeGitHub(fixture.issue);
+    const runner = new WorkflowRunner(fixture.config, { github, harness, stateStore });
+
+    await runner.runNext();
+    const blocked = await stateStore.load();
+    expect(blocked?.state).toBe("BLOCKED");
+    expect(blocked?.blockedReason).toMatch(/timed out/i);
+    expect(blocked?.rejectedWrite?.stage).toBe("implementation");
+    const headBefore = blocked?.rejectedWrite?.headBefore;
+    expect(headBefore).toBeTruthy();
+    expect(harness.calls).toEqual(["plan", "implement"]);
+
+    // Resume without recovery must not invoke another worker.
+    await runner.resume();
+    expect((await stateStore.load())?.state).toBe("BLOCKED");
+    expect(harness.calls).toEqual(["plan", "implement"]);
+
+    // Reset to the pre-call HEAD plus a clean tree permits the retry, which
+    // then completes the run.
+    const worktree = (await stateStore.load())!.worktreePath!;
+    await rm(join(worktree, "partial.txt"), { force: true });
+    await git(worktree, ["reset", "--hard", headBefore!]);
+    await runner.resume();
+    const done = await stateStore.load();
+    expect(done?.state).toBe("READY_TO_MERGE");
+    expect(done?.rejectedWrite).toBeUndefined();
+    expect(harness.calls).toEqual(["plan", "implement", "implement", "review"]);
+    expect(github.createdPullRequests).toHaveLength(1);
+  });
 });
 
 class FakeGitHub implements GitHubPort {
@@ -798,8 +852,10 @@ class FakeGitHub implements GitHubPort {
 class FakeHarness {
   readonly calls: string[] = [];
   private reviewCalls = 0;
+  private planTimedOut = false;
+  private implementTimedOut = false;
 
-  constructor(private readonly options: { reviewDefectFirst?: boolean; planNeedsOwner?: boolean; implementationCrash?: boolean; implementationSummary?: string } = {}) {}
+  constructor(private readonly options: { reviewDefectFirst?: boolean; planNeedsOwner?: boolean; implementationCrash?: boolean; implementationSummary?: string; planTimeoutOnce?: boolean; implementTimeoutOnce?: boolean } = {}) {}
 
   async refine(): Promise<RefinementResult> {
     throw new Error("refinement is not used by workflow tests");
@@ -807,6 +863,10 @@ class FakeHarness {
 
   async plan(): Promise<PlanResult> {
     this.calls.push("plan");
+    if (this.options.planTimeoutOnce && !this.planTimedOut) {
+      this.planTimedOut = true;
+      throw new HarnessTimeoutError("plan", 1);
+    }
     if (this.options.planNeedsOwner) {
       return {
         status: "NEEDS_OWNER",
@@ -833,6 +893,11 @@ class FakeHarness {
 
   async implement(cwd: string): Promise<ExecutionResult> {
     this.calls.push("implement");
+    if (this.options.implementTimeoutOnce && !this.implementTimedOut) {
+      this.implementTimedOut = true;
+      await writeFile(join(cwd, "partial.txt"), "partial\n", "utf8");
+      throw new HarnessTimeoutError("implement", 1);
+    }
     await writeFile(join(cwd, "implementation.txt"), "implemented\n", "utf8");
     if (this.options.implementationCrash) throw new Error("implementation process interrupted");
     return { status: "COMPLETED", summary: this.options.implementationSummary ?? "Implemented the fixture change.", validation: [], risks: [] };
