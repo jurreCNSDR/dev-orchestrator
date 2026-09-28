@@ -131,6 +131,36 @@ export function validateRefinementResult(value: unknown): RefinementResult {
   return RefinementSchema.parse(value);
 }
 
+/** Default bound for every coding-harness invocation (#27). Generous for
+ * real planning/implementation work; a hung or input-waiting worker blocks
+ * instead of stalling the run (and the active-run lock) forever. */
+export const DEFAULT_HARNESS_TIMEOUT_MS = 1_800_000;
+
+/** Maximum configurable harness timeout (#27). */
+export const MAX_HARNESS_TIMEOUT_MS = 3_600_000;
+
+/**
+ * Thrown when a harness subprocess exceeds its time bound.
+ * The runner converts this into a clean BLOCKED handoff for read-only
+ * stages, or into the rejected-write path for write-capable stages, so the
+ * durable pre-call SHA boundary is recorded. No result is accepted and no
+ * gate is passed. Process-group termination is owned by `runProcess`: an
+ * unconfirmed termination retains the workflow lock exactly as today via
+ * the execution scope.
+ */
+export class HarnessTimeoutError extends Error {
+  constructor(
+    public readonly stage: string,
+    public readonly timeoutMs: number,
+  ) {
+    super(
+      `Harness ${stage} timed out after ${timeoutMs}ms. ` +
+        `No result was accepted and no gate was passed.`,
+    );
+    this.name = "HarnessTimeoutError";
+  }
+}
+
 /**
  * Thrown when a harness output file exceeds the bounded read ceiling.
  * The runner converts this into an actionable BLOCKED handoff (with
@@ -241,6 +271,8 @@ export interface CodingHarness {
 }
 
 export class CodexCliHarness implements CodingHarness {
+  constructor(private readonly options: { timeoutMs?: number } = {}) {}
+
   async refine(cwd: string, prompt: string, profile: ModelInvocationProfile): Promise<RefinementResult> {
     return this.runStructured(cwd, prompt, RefinementSchema, "read-only", profile, "refine") as Promise<RefinementResult>;
   }
@@ -288,9 +320,20 @@ export class CodexCliHarness implements CodingHarness {
       args.push("-c", `model_reasoning_effort="${profile.reasoningEffort}"`);
       args.push("--output-schema", schemaPath, "--output-last-message", outputPath, prompt);
 
+      // Bound the least predictable subprocess in the system (#27). Preflight
+      // and deterministic verification are strictly bounded; the harness must
+      // be too, or a hung worker stalls the run while holding the lock.
+      const timeoutMs = this.options.timeoutMs ?? DEFAULT_HARNESS_TIMEOUT_MS;
       // The harness can execute worktree code. Withhold control-plane
       // credentials as well as poisoned repository-selection overrides.
-      await execa("codex", args, { cwd, stdio: "inherit", env: executionChildEnv() });
+      try {
+        await execa("codex", args, { cwd, stdio: "inherit", env: executionChildEnv(), timeoutMs });
+      } catch (error) {
+        if (error instanceof Error && /failed \((timeout|termination-unconfirmed)\)/.test(error.message)) {
+          throw new HarnessTimeoutError(stage, timeoutMs);
+        }
+        throw error;
+      }
       assertRunning();
       // Bounded read before parsing: an excessive worker result becomes an
       // actionable overflow failure instead of unbounded memory use.

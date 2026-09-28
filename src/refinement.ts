@@ -9,7 +9,7 @@ import { compileIssueExecutionPolicy, findWorkflowPolicyWeakenings } from "./wor
 import { resolveModelProfile } from "./model-policy.js";
 import { validateRefinementResult } from "./harness.js";
 import { boundIssueContract, checkPromptBudget, resolvePayloadLimits } from "./payloads.js";
-import { HarnessOutputMissingError, HarnessOutputOverflowError, HarnessOutputParseError } from "./harness.js";
+import { HarnessOutputMissingError, HarnessOutputOverflowError, HarnessOutputParseError, HarnessTimeoutError } from "./harness.js";
 import type { RefinementResult } from "./types.js";
 
 export interface RefinementOptions {
@@ -58,6 +58,9 @@ export async function refineIssue(
       resolveModelProfile("refine", policy, config.modelPolicy)
     ));
   } catch (error) {
+    if (error instanceof HarnessTimeoutError) {
+      throw new Error(`${error.message} No refinement result was accepted.`);
+    }
     if (error instanceof HarnessOutputOverflowError || error instanceof HarnessOutputParseError) {
       throw new Error(`${error.message} Narrow the issue scope or split it before refining.`);
     }
