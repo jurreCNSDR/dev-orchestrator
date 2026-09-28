@@ -41,7 +41,7 @@ import {
   utf8Bytes,
 } from "../src/payloads.js";
 import type { OrchestratorConfig } from "../src/config.js";
-import type { GitHubIssue, GitHubPort } from "../src/github.js";
+import type { GitHubIssue, GitHubPort, RepositoryOwnerType } from "../src/github.js";
 import type { ExecutionResult, PlanResult, ReviewResult, RunState, SpecialVerificationResult } from "../src/types.js";
 
 const SIZES = [
@@ -221,6 +221,7 @@ class BenchGitHub implements GitHubPort {
     return { id: this.comments.length, createdAt: "2026-01-01T00:00:00Z" };
   }
   async latestDecision(): Promise<string | null> { return null; }
+  async getRepositoryOwnerType(): Promise<RepositoryOwnerType> { return "User"; }
   async findOpenPullRequestForIssue(): Promise<{ number: number; url: string } | null> { return null; }
   async createPullRequest(): Promise<{ number: number; url: string }> {
     const pr = { number: 101, url: "https://example.test/pulls/101" };
