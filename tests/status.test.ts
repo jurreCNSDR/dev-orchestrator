@@ -119,4 +119,15 @@ describe("run status formatter", () => {
     expect(output).toContain("Pull request: #12 https://example.test/pull/12");
     expect(output).toContain("Inspect the PR and merge it as the owner.");
   });
+
+  it("surfaces an output-limit bound instead of a generic failed check", () => {
+    const output = formatRunStatus(state({
+      state: "BLOCKED",
+      blockedReason: "Deterministic verification output exceeded the configured bound (pnpm test, bound 1048576 bytes, failure output-limit). Raise commandLimits.maxOutputBytes in workflow.yml.",
+      verification: { passed: false, checks: [{ command: "pnpm test", passed: false, output: "truncated", failure: "output-limit", truncated: true }] }
+    }));
+    expect(output).toContain("pnpm test: output-limit (bound exceeded)");
+    expect(output).toContain("1048576 bytes");
+    expect(output).toContain("output-limit (exceeded command output bound");
+  });
 });

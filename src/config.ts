@@ -43,8 +43,8 @@ const ConfigSchema = z.object({
   }).default({ requiredEnv: ["GITHUB_TOKEN"], commands: ["git --version", "codex --version"] }),
   commandLimits: z.object({
     timeoutMs: z.number().int().positive().max(600_000).default(120_000),
-    maxOutputBytes: z.number().int().min(MIN_OUTPUT_BYTES).max(10 * 1024 * 1024).default(256 * 1024)
-  }).default({ timeoutMs: 120_000, maxOutputBytes: 256 * 1024 }),
+    maxOutputBytes: z.number().int().min(MIN_OUTPUT_BYTES).max(10 * 1024 * 1024).default(1024 * 1024)
+  }).default({ timeoutMs: 120_000, maxOutputBytes: 1024 * 1024 }),
   githubLimits: z.object({
     perPage: z.number().int().min(1).max(100).default(DEFAULT_GITHUB_LIMITS.perPage),
     maxPages: z.number().int().min(1).max(10).default(DEFAULT_GITHUB_LIMITS.maxPages),

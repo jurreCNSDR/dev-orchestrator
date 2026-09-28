@@ -156,6 +156,60 @@ describe("workflow integration", () => {
     expect(github.comments.some((comment) => comment.includes("ready for owner review"))).toBe(true);
   });
 
+  it("blocks on output-limit overflow without scheduling remediation", async () => {
+    const fixture = await createFixture();
+    fixture.config.validation = ["pnpm test"];
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness();
+    const github = new FakeGitHub(fixture.issue);
+    const verify: typeof runVerification = async () => ({
+      passed: false,
+      checks: [{ command: "pnpm test", passed: false, output: "truncated output", failure: "output-limit", truncated: true }]
+    });
+
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore, verify }).runNext();
+    const state = await stateStore.load();
+
+    expect(state?.state).toBe("BLOCKED");
+    expect(state?.blockedReason).toContain("pnpm test");
+    expect(state?.blockedReason).toContain("1048576 bytes");
+    expect(state?.blockedReason).toContain("commandLimits.maxOutputBytes");
+    expect(state?.blockedReason).toContain("No remediation");
+    expect(state?.verificationRemediationCycle).toBe(0);
+    expect(state?.pendingRemediationFindings ?? []).toEqual([]);
+    expect(harness.calls).toEqual(["plan", "implement"]);
+    expect(stateStore.transitions).toContain("VERIFYING");
+    expect(stateStore.transitions).not.toContain("FIXING");
+    expect(github.createdPullRequests).toEqual([]);
+    const status = formatRunStatus(state!);
+    expect(status).toContain("output-limit");
+    expect(status).toContain("1048576 bytes");
+  });
+
+  it("routes a genuinely failing command to remediation", async () => {
+    const fixture = await createFixture();
+    fixture.config.validation = ["pnpm test"];
+    const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));
+    const harness = new FakeHarness();
+    const github = new FakeGitHub(fixture.issue);
+    let calls = 0;
+    const verify: typeof runVerification = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { passed: false, checks: [{ command: "pnpm test", passed: false, output: "test failed", failure: "nonzero-exit", exitCode: 1 }] };
+      }
+      return { passed: true, checks: [{ command: "pnpm test", passed: true, output: "ok" }] };
+    };
+
+    await new WorkflowRunner(fixture.config, { github, harness, stateStore, verify }).runNext();
+    const state = await stateStore.load();
+
+    expect(state?.state).toBe("READY_TO_MERGE");
+    expect(harness.calls).toContain("remediate");
+    expect(state?.verificationRemediationCycle).toBe(1);
+    expect(state?.verification?.passed).toBe(true);
+  });
+
   it("pauses for an owner decision and resumes the same run", async () => {
     const fixture = await createFixture();
     const stateStore = new RecordingStateStore(join(fixture.root, "state", "run.json"));

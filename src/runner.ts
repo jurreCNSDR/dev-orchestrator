@@ -625,6 +625,12 @@ export class WorkflowRunner {
     state = { ...state, verification, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
 
+    const initialOverflow = findOutputOverflowCheck(verification);
+    if (initialOverflow) {
+      await this.block(state, issue, verificationOutputOverflowReason(initialOverflow, this.commandOutputBound(), "Deterministic verification"));
+      return null;
+    }
+
     while (!verification.passed) {
       if (state.verificationRemediationCycle >= this.config.maxVerificationRemediations) {
         await this.block(state, issue, "Configured deterministic verification still fails after the verification remediation budget was exhausted.");
@@ -775,6 +781,11 @@ export class WorkflowRunner {
     const verification = await this.verify(cwd, state.policy.validation ?? this.config.validation, this.config.commandLimits ?? defaultCommandLimits);
     state = { ...state, verification, updatedAt: new Date().toISOString() };
     await this.stateStore.save(state);
+    const postRemediationOverflow = findOutputOverflowCheck(verification);
+    if (postRemediationOverflow) {
+      await this.block(state, issue, verificationOutputOverflowReason(postRemediationOverflow, this.commandOutputBound(), "Deterministic verification after remediation"));
+      return null;
+    }
     if (!verification.passed) {
       await this.block(state, issue, "Deterministic verification failed after remediation.");
       return null;
@@ -1111,6 +1122,11 @@ export class WorkflowRunner {
       verification = await this.verify(cwd, state.policy.validation ?? this.config.validation, this.config.commandLimits ?? defaultCommandLimits);
       state = { ...state, verification, updatedAt: new Date().toISOString() };
       await this.stateStore.save(state);
+      const finalOverflow = findOutputOverflowCheck(verification);
+      if (finalOverflow) {
+        await this.block(state, issue, `${verificationOutputOverflowReason(finalOverflow, this.commandOutputBound(), "Final deterministic verification")} The reviewed commit is no longer eligible for publication until the bound is raised and verification is re-run via resume.`);
+        return;
+      }
       if (!verification.passed) {
         await this.block(state, issue, "Final deterministic verification failed. The reviewed commit is no longer eligible for publication.");
         return;
@@ -1447,6 +1463,10 @@ export class WorkflowRunner {
     return { ...state.execution, summary: state.correctedSummary };
   }
 
+  private commandOutputBound(): number {
+    return this.config.commandLimits?.maxOutputBytes ?? defaultCommandLimits.maxOutputBytes;
+  }
+
   private async block(state: RunState, issue: Pick<GitHubIssue, "number">, reason: string, options: { notify?: boolean } = {}): Promise<RunState> {    const blocked = await this.stateStore.transition({ ...state, blockedReason: reason }, "BLOCKED");
     // Bound the external diagnostic independently of the durable copy: the
     // saved state keeps up to STATE_LIMITS.string bytes, but the GitHub
@@ -1607,7 +1627,7 @@ export class WorkflowRunner {
   }
 }
 
-const defaultCommandLimits = { timeoutMs: 120_000, maxOutputBytes: 256 * 1024 };
+const defaultCommandLimits = { timeoutMs: 120_000, maxOutputBytes: 1024 * 1024 };
 
 function formatGitHubLimits(limits?: { perPage: number; maxPages: number; maxRetries: number; baseDelayMs: number }): string {
   const resolved = { ...DEFAULT_GITHUB_LIMITS, ...limits };
@@ -1636,6 +1656,14 @@ function verificationFailures(result: RunState["verification"]): ReviewFinding[]
       evidence: `${check.failure ?? "failed"}: ${check.output.slice(-4000) || "No command output"}`,
       requirement: "Configured repository verification must pass before review."
     }));
+}
+
+function findOutputOverflowCheck(result: RunState["verification"]): NonNullable<RunState["verification"]>["checks"][number] | undefined {
+  return (result?.checks ?? []).find((check) => !check.passed && check.failure === "output-limit");
+}
+
+function verificationOutputOverflowReason(check: { command: string }, bound: number, context: string): string {
+  return `${context} output exceeded the configured bound (${check.command}, bound ${bound} bytes, failure output-limit). The command may have passed, but its combined output did not fit commandLimits.maxOutputBytes so the process was stopped. Raise commandLimits.maxOutputBytes in workflow.yml to allow larger validation output, then run resume. No remediation was scheduled and no verification remediation cycle was consumed. Persisted output remains capped by the durable evidence bound with a truncation marker.`;
 }
 
 function requiredSpecialVerifications(
