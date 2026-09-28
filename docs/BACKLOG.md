@@ -203,6 +203,7 @@ Rough effort from the current codebase:
 - [ ] Add a Claude Code harness adapter behind the same semantic contract.
 - [ ] Define harness capability/health discovery so routing knows whether a worker supports required permissions, structured output, context capacity and tools.
 - [ ] Add provider/harness-specific prompt compilation so stable prompt best practices can differ without duplicating workflow logic.
+- [ ] Promote the checked-in review skills into harness prompt compilation so orchestrated and interactive reviews share one contract. `.opencode/skills/` and `.agents/skills/` already carry `independent-review` and `adversarial-security-review` twins with a `ReviewResult`-compatible verdict/finding contract, but orchestrated `codex exec` runs in target worktrees cannot auto-discover dev-orchestrator repo skills, so `reviewPrompt()` still inlines equivalent instructions. Compile review prompts from the checked-in skills (keeping the twins in sync until one source feeds both) without duplicating workflow logic or leaking harness concepts into workflow semantics.
 - [ ] Allow configurable cross-family implementation/review separation, for example one model family implements while another independently reviews.
 - [ ] Add local/OpenAI-compatible endpoint support through the same routing layer when the configured hardware/harness can actually execute the requested class.
 - [ ] Verify that a workflow can switch harness/model after an approved fallback event using only structured durable handoff state.
