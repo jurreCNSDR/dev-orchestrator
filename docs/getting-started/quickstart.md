@@ -12,7 +12,7 @@ You need:
 - Git with permission to push to the target GitHub repository.
 - [Corepack](https://nodejs.org/api/corepack.html) and pnpm (this project pins pnpm 10.15.1).
 - The **Codex CLI**, installed and signed in for the account you intend to use. Check that `codex --version` works. Codex is the only supported coding harness right now.
-- [GitHub CLI](https://cli.github.com/) signed in with access to the target repository, or a GitHub token with repository/issue/PR access.
+- A fine-grained GitHub personal access token scoped to the single target repository for the orchestrator API; configure Git push authentication separately (a credential helper or SSH key). GitHub CLI is optional.
 - An open GitHub issue and a target repository with `docs/BACKLOG.md` and `docs/CHANGELOG.md` (or matching paths you configure). Put the issue in the backlog as `- [ ] #123 — Describe the work` before running it.
 
 In your terminal, check the tools:
@@ -21,10 +21,10 @@ In your terminal, check the tools:
 node --version
 git --version
 codex --version
-gh auth status
+gh auth status # optional: checks your GitHub CLI sign-in
 ```
 
-If a command is missing, install or sign in to that tool first. `gh auth status` is optional if you already have a suitable GitHub token. Never paste tokens into `workflow.yml` or commit them.
+If a required command is missing, install or sign in to that tool first. `gh auth status` is optional and does not prove that your fine-grained token has the required permissions. Never paste tokens into `workflow.yml` or commit them.
 
 ## 2. Install Dev Orchestrator
 
@@ -40,13 +40,18 @@ pnpm lint && pnpm typecheck && pnpm test && pnpm build
 
 All commands must finish successfully. Keep this terminal in `dev-orchestrator` for the commands below. There is no global install command; you run it from this clone with `pnpm dev --`.
 
-Give this terminal access to GitHub. With GitHub CLI already signed in:
+Create a **fine-grained personal access token** restricted to your single target repository and supply it as `GITHUB_TOKEN` to the orchestrator process using your private credential manager. Set it again for each new terminal session. Avoid using `gh auth token` here: it may return a broad account token.
 
-```bash
-export GITHUB_TOKEN="$(gh auth token)"
-```
+Grant the token these repository permissions:
 
-Do this again in a new terminal session. Otherwise set `GITHUB_TOKEN` using your usual private credential manager. The account/token must be able to read/update issues, comment and create PRs; Git also needs separate push access to `origin`.
+| Permission | Access needed for |
+| --- | --- |
+| Issues: read and write | Read issues, dependencies and comments; post decision/blocker comments; update approved refinements |
+| Pull requests: read and write | Find/reconcile open PRs and create a PR |
+| Contents: read and write | Required only if the same token authenticates Git fetch/push through your credential helper; otherwise configure Git transport separately |
+| Metadata: read | Included automatically with fine-grained tokens |
+
+The GitHub API client uses `GITHUB_TOKEN` **inside the orchestrator process**. Harness and configured-command children do not receive it. `git push` uses your operator-configured Git credential helper or SSH authentication; if your helper uses the same fine-grained token, it needs Contents: read and write. Confirm your Git transport can push to `origin` before starting a run.
 
 ## 3. Prepare the repository you want to change
 

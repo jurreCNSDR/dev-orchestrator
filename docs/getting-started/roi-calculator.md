@@ -15,11 +15,10 @@ corepack enable
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build
 codex --version
-gh auth status
-export GITHUB_TOKEN="$(gh auth token)"
+gh auth status # optional
 ```
 
-If you use a different private token source, set `GITHUB_TOKEN` through it instead. Do not add tokens or ROI Calculator's `.env.local` to the workflow file or Git. Repeat the export in each new terminal session.
+Set `GITHUB_TOKEN` from your private credential manager to a fine-grained token scoped only to ROI Calculator, with the permissions in the [general quickstart](quickstart.md#2-install-dev-orchestrator). Do not use a broad `gh auth token` for the orchestrator or add tokens or ROI Calculator's `.env.local` to the workflow file or Git. Supply the token again in each new terminal session. Git push still needs your configured credential helper or SSH authentication.
 
 ## 2. Check the ROI Calculator checkout
 
