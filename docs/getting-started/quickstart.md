@@ -99,6 +99,17 @@ validation:
 
 `repositoryPath` must be the absolute path to the **top level of your target clone**, not a symlink and not the orchestrator directory. Change `validation` to the **real commands in your target repo**, not the commands that validate Dev Orchestrator. Make sure the configured backlog/changelog paths exist inside the target. Keep the other settings in the copied example unless you know you need to change them. `workflow.yml` is ignored by Git in this project; the local run state is under `.dev-orchestrator/` in the **orchestrator** clone.
 
+Size the command output bound once per repository. In the target clone, measure each configured command (combined stdout/stderr):
+
+```bash
+eval "pnpm lint" 2>&1 | wc -c
+eval "pnpm typecheck" 2>&1 | wc -c
+eval "pnpm test" 2>&1 | wc -c
+eval "pnpm build" 2>&1 | wc -c
+```
+
+Set `commandLimits.maxOutputBytes` in `workflow.yml` with headroom over the largest result (the shipped example uses `1048576` after measuring ~310 KiB of test output). If a command later exceeds the bound, the run blocks for owner attention naming the command and the bound — raise the bound and resume. An overflow never schedules remediation for a defect that does not exist.
+
 ## 5. Run one issue
 
 Replace `123` below with the number of an open issue in your target repo. Still in `dev-orchestrator`:

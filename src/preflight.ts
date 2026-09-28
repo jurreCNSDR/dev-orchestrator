@@ -85,9 +85,11 @@ export async function runPreflight(input: {
   }
 
   for (const command of input.config.preflight.commands) {
-    const result = await runBoundedCommand(command, input.config.repositoryPath, input.config.commandLimits ?? { timeoutMs: 120_000, maxOutputBytes: 256 * 1024 });
+    const bound = input.config.commandLimits?.maxOutputBytes ?? 1024 * 1024;
+    const result = await runBoundedCommand(command, input.config.repositoryPath, input.config.commandLimits ?? { timeoutMs: 120_000, maxOutputBytes: 1024 * 1024 });
     const label = Array.isArray(command) ? command.join(" ") : command;
     if (result.passed) evidence.push(`${label}: ${(result.output || "passed").trim().split(/\r?\n/)[0]}`);
+    else if (result.failure === "output-limit") blockers.push(`${label}: output-limit (bound ${bound} bytes): command output exceeded commandLimits.maxOutputBytes. Raise commandLimits.maxOutputBytes in workflow.yml to allow larger output: ${result.output}`);
     else blockers.push(`${label}: ${result.failure ?? "failed"}${result.truncated ? " (output truncated)" : ""}: ${result.output}`);
   }
 

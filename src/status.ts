@@ -54,7 +54,9 @@ function validationSummary(state: RunState): string {
   if (!state.verification) return "not run";
   const passed = state.verification.checks.filter((check) => check.passed).length;
   const total = state.verification.checks.length;
-  return `${state.verification.passed ? "passed" : "failed"} (${passed}/${total} checks passed)`;
+  const overflow = state.verification.checks.find((check) => !check.passed && check.failure === "output-limit");
+  const base = `${state.verification.passed ? "passed" : "failed"} (${passed}/${total} checks passed)`;
+  return overflow ? `${base}; ${overflow.command}: output-limit (bound exceeded)` : base;
 }
 
 function reviewSummary(state: RunState): string {
@@ -93,7 +95,9 @@ function failedAttemptDetails(state: RunState): string {
   // recent failures. Omission is explicit so status cannot grow without limit.
   const failedChecks = state.verification?.checks.filter((check) => !check.passed) ?? [];
   const recentChecks = failedChecks.slice(-3);
-  details.push(...recentChecks.map((check) => `verification ${check.command}: ${check.failure ?? "failed"} — ${compact(check.output)}`));
+  details.push(...recentChecks.map((check) => check.failure === "output-limit"
+    ? `verification ${check.command}: output-limit (exceeded command output bound — raise commandLimits.maxOutputBytes) — ${compact(check.output)}`
+    : `verification ${check.command}: ${check.failure ?? "failed"} — ${compact(check.output)}`));
   if (failedChecks.length > recentChecks.length) {
     details.push(`${failedChecks.length - recentChecks.length} earlier failed check(s) omitted`);
   }

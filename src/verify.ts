@@ -4,7 +4,7 @@ import type { VerificationResult } from "./types.js";
 
 export type { VerificationResult } from "./types.js";
 
-export async function runVerification(cwd: string, commands: CommandSpec[], limits: CommandLimits = { timeoutMs: 120_000, maxOutputBytes: 256 * 1024 }): Promise<VerificationResult> {
+export async function runVerification(cwd: string, commands: CommandSpec[], limits: CommandLimits = { timeoutMs: 120_000, maxOutputBytes: 1024 * 1024 }): Promise<VerificationResult> {
   const checks: VerificationResult["checks"] = [];
 
   for (const command of commands) {

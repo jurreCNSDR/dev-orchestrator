@@ -47,10 +47,17 @@ preflight:
 # Applied to combined stdout/stderr in preflight and deterministic verification.
 # Strings use argument parsing, not an implicit shell. Prefer argv arrays;
 # invoke [sh, -c, "..."] explicitly for trusted owner-controlled shell syntax.
-# maxOutputBytes must be >= 46 to fit the truncation marker. Overflow fails.
+# maxOutputBytes must be >= 46 to fit the truncation marker. An output-limit
+# overflow blocks for owner attention (naming the command, the bound and how
+# to raise it) and does not consume a verification remediation cycle.
+# Persisted output remains capped by the durable evidence bound (256 KiB)
+# with a truncation marker.
+# Measured 2026-09-28 in this repository: pnpm lint 90 bytes,
+# pnpm typecheck 116 bytes, pnpm build 103 bytes, pnpm test 310189 bytes.
+# 1048576 bytes (~1 MiB) leaves ~3.3x headroom over the current test output.
 commandLimits:
   timeoutMs: 120000
-  maxOutputBytes: 262144
+  maxOutputBytes: 1048576
 
 # Lookups fetch at most maxPages + 1 pages (the last is an existence probe).
 # Decision polls use the persisted request ID/time, never a moving local clock.
