@@ -82,6 +82,16 @@ describe("owner-decision account preflight (issue #30)", () => {
     expect(result.blockers.join("\n")).toContain("decisionOwner");
   });
 
+  it("blocks an unknown repository owner type with the actionable decider message", async () => {
+    const root = await mkdtemp(join(tmpdir(), "preflight-"));
+    dirs.push(root);
+    await writeFile(join(root, "BACKLOG.md"), "- [ ] #42 — Work\n");
+    const result = await check(root, "Clean title", { ownerType: "Other" });
+    expect(result.passed).toBe(false);
+    expect(result.blockers.join("\n")).toContain("cannot be established");
+    expect(result.blockers.join("\n")).toContain("decisionOwner");
+  });
+
   it("blocks when the repository owner type cannot be established", async () => {
     const root = await mkdtemp(join(tmpdir(), "preflight-"));
     dirs.push(root);

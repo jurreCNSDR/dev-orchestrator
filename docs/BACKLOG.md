@@ -81,7 +81,7 @@ Second hardening pass, from the pre-dogfooding audit of the merged v0.0.1 loop. 
 - [x] #27 — Bound the coding-harness invocation with an explicit timeout
 - [x] #29 — Resolve the normalImplementationFlow policy-floor exception
 - [x] #30 — Make the authoritative owner-decision account explicit
-- [ ] #45 — Follow-up: owner-decision account gaps from #30 (blocked by #30)
+- [x] #45 — Follow-up: owner-decision account gaps from #30 (blocked by #30)
 - [ ] #31 — Make near-miss owner-decision replies self-diagnosing
 - [ ] #32 — Reject unknown run flags and validate state-file placement
 - [ ] #33 — Render the refinement preview as a line diff
