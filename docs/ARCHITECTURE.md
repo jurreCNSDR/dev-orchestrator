@@ -216,6 +216,24 @@ Provenance distinguishes `repository-default`, `issue-override`, `inferred`, and
 `conservative-default`. Issue metadata and changed-work inference are monotonic:
 they may add gates but cannot weaken repository safety defaults.
 
+`normalImplementationFlow` is the documented exception to the monotonic floor
+(owner decision, issue #29). An issue body may override the repository default
+in both directions (`true` ↔ `false`), with provenance `issue-override`.
+
+It is a work-type selector, not a safety gate: `true` selects normal feature
+implementation prompts while `false` selects research/decision prompts with
+post-decision writes limited to accepted ADR/docs/proof obligations
+(`src/prompts.ts`). It does not bypass deterministic verification, required
+independent/security review, special verification, or owner merge. Scope hygiene
+and fresh review still enforce the issue contract, and the high-risk
+model-budget difference (`src/model-policy.ts`) is a cost choice, not a safety
+bypass. Removing the exception would prevent a research-default repository from
+running a legitimate normal implementation issue via issue text alone.
+
+Consistent consequences: `findWorkflowPolicyWeakenings` excludes the key, and
+`mergePolicyFloor` adopts the latest issue value for the key on resume rather
+than holding the saved floor.
+
 ### State store
 
 v0.0.1 uses one atomic local JSON state file under `.dev-orchestrator/`.
