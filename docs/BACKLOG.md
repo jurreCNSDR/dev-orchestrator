@@ -75,7 +75,7 @@ Second hardening pass, from the pre-dogfooding audit of the merged v0.0.1 loop. 
 - [x] #35 — Harden public-history attribution gaps from #23 (blocked by #23)
 - [x] #24 — Route finalization record failures to a recoverable blocker
 - [x] #25 — Detect publication-blocking issue content during preflight (blocked by #23)
-- [ ] #28 — Keep GitHub credentials out of harness and verification child environments
+- [x] #28 — Keep GitHub credentials out of harness and verification child environments
 - [x] #26 — Align the deterministic verification output bound with real command output
 - [ ] #27 — Bound the coding-harness invocation with an explicit timeout
 - [ ] #29 — Resolve the normalImplementationFlow policy-floor exception
