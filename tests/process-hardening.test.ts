@@ -122,6 +122,35 @@ describe("bounded process execution", () => {
     expect(result).toMatchObject({ passed: true });
     expect(result.failure).toBeUndefined();
   });
+  it("tolerates detached helpers that outlive the old reap grace (issue #34)", async () => {
+    // Reproduction shape from #34: a same-group child holding no stdio pipes
+    // that exits on its own ~400ms after the parent — like post-commit `git gc`,
+    // bundler service shutdown or test-worker teardown. Under the old 200ms
+    // post-close grace this clean exit was killed and reported as descendants;
+    // the extended grace lets it reap naturally. Fails if the grace regresses.
+    const helper = `setTimeout(()=>{},400)`;
+    const source = `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(helper)}],{stdio:'ignore'});c.unref();process.exit(0);`;
+    const result = await run(source, 128, 10000);
+    expect(result).toMatchObject({ passed: true });
+    expect(result.failure).toBeUndefined();
+  });
+  it("still reports close-path descendants that never exit (issue #34)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "process-hardening-")); roots.push(root);
+    const ready = join(root, "ready"), late = join(root, "late");
+    const child = `require('node:fs').writeFileSync(${JSON.stringify(ready)},String(process.pid));setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(late)},'unsafe'),8000);setInterval(()=>{},1000)`;
+    // Parent exits immediately; the child holds no pipes so close fires, but the
+    // group never reaps. Past the grace this must still surface as a descendants
+    // failure and terminate the leak — the extended grace delays the verdict, it
+    // never excuses a genuine leak.
+    const source = `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(child)}],{stdio:'ignore'});c.unref();process.exit(0);`;
+    const started = Date.now();
+    const result = await run(source, 128, 15000);
+    expect(result.failure).toBe("descendants");
+    expect(Date.now() - started).toBeLessThan(9000);
+    const pid = Number(await readFile(ready, "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
+    await expect(stat(late)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 12000);
   it("reports leaked descendants holding pipes even when the parent exits promptly", async () => {
     const root = await mkdtemp(join(tmpdir(), "process-hardening-")); roots.push(root);
     const ready = join(root, "ready"), late = join(root, "late");

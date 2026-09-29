@@ -35,7 +35,29 @@ async function groupGoneSoon(pid: number, graceMs: number): Promise<boolean> {
 // Post-exit grace for stdio close before a missing close implies pipes held by descendants.
 const EXIT_CLOSE_GRACE_MS = 500;
 // Post-close grace for a lingering group leader/zombie or short-lived helper to reap naturally.
-const CLOSE_REAP_GRACE_MS = 200;
+// Issue #34 reproduction (2026-09-29, Node v25.3.0, git 2.49.0, darwin), full
+// evidence on the issue record:
+// - Detached same-group helpers holding no stdio pipes and exiting on their own
+//   were killed and reported as `descendants` whenever they outlived close by more
+//   than the old 200ms grace: 15/15 failures at 250/400/700ms lifetimes, 10/10
+//   passes at 50/100ms, though each command itself exited 0.
+// - Real helper-class durations exceed the old grace by an order of magnitude:
+//   foreground `git gc` on a ~240MB scratch repo measured 2708ms. Background
+//   `gc --auto` detaches out of the process group (25 + 15 + 10 commits across
+//   three scratch repos, 0 descendants failures), so in-group lingering is the
+//   shutdown/teardown class (post-commit hooks, bundler service shutdown,
+//   worker teardown), measured here up to 700ms plus scheduler inflation under
+//   CPU load. The 1000ms grace covers that demonstrated class with margin; a
+//   larger grace would delay every genuine-leak verdict for no measured benefit.
+// - This repo's own validation commands (eslint, tsc, vitest, build, repeated
+//   and under load) showed 0 descendants failures before and after.
+// The grace is an early-exit polling deadline, so commands without lingerers pay
+// nothing extra (a 700ms helper resolves in ~850ms, not grace + overhead); groups
+// still present at the deadline are terminated and reported exactly as before.
+// Worst-case settle arithmetic stays inside the withLock 5s bound (1s + 1s signal
+// waits + 0.5s exit watchdog + this grace). The pipe-holding leak path and the
+// termination budgets are unchanged.
+const CLOSE_REAP_GRACE_MS = 1000;
 // How long each escalation signal waits for the leader's exit event before
 // escalating or declaring cleanup unresolved. Mirrors the previous 2x1s
 // budget so the withLock 5s settle bound still covers the sequence.
