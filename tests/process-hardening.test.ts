@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -38,6 +38,65 @@ describe("bounded process execution", () => {
     const result = await runVerification(".", [[process.execPath, "-e", "setTimeout(()=>{},10000)"]], { timeoutMs: 100, maxOutputBytes: 64 });
     expect(result.checks[0]).toMatchObject({ passed: false, failure: "timeout", output: "" });
     expect(await runBoundedCommand(["/no-such-command-hardening-test"], ".", { timeoutMs: 100, maxOutputBytes: 64 })).toMatchObject({ passed: false, failure: "spawn-failure" });
+  });
+  it("preserves output-limit when cleanup succeeds on a live child", async () => {
+    const result = await run("setInterval(()=>{process.stdout.write('x'.repeat(50))},5)", 128, 2000);
+    expect(result).toMatchObject({ passed: false, failure: "output-limit", truncated: true });
+  });
+  it("ignores transient group-visibility noise after the leader exits", async () => {
+    // Simulates scheduling/reaping delay: existence probes report the group
+    // present until the escalation completes, even though the leader already
+    // exited on SIGTERM. The original timeout must survive, not become
+    // termination-unconfirmed. Hook-counted, not timing-raced.
+    const realKill = process.kill.bind(process);
+    let sigkillSeen = false;
+    const spy = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number): boolean => {
+      if (pid < 0 && signal === "SIGKILL") sigkillSeen = true;
+      if (pid < 0 && signal === 0 && !sigkillSeen) return true;
+      return (realKill as (pid: number, signal?: string | number) => boolean)(pid, signal);
+    }) as typeof process.kill);
+    try {
+      const result = await run("setTimeout(()=>{},10000)", 64, 200);
+      expect(result).toMatchObject({ passed: false, failure: "timeout", truncated: false });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  it("reports termination-unconfirmed only when cleanup is genuinely unresolved", async () => {
+    // SIGKILL delivery itself fails (non-ESRCH), so cleanup cannot be proven.
+    // Fail-closed: the original timeout is replaced and the scope records it.
+    const root = await mkdtemp(join(tmpdir(), "process-hardening-")); roots.push(root);
+    const ready = join(root, "ready");
+    const realKill = process.kill.bind(process);
+    const spy = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number): boolean => {
+      if (pid < 0 && signal === "SIGKILL") {
+        const error = new Error("mocked unkillable group") as NodeJS.ErrnoException;
+        error.code = "EPERM";
+        throw error;
+      }
+      return (realKill as (pid: number, signal?: string | number) => boolean)(pid, signal);
+    }) as typeof process.kill);
+    const scope = new ExecutionScope();
+    try {
+      const result = await withinExecution(scope, () => runBoundedCommand(
+        [process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(ready)},String(process.pid));process.on('SIGTERM',()=>{});setInterval(()=>{},1000)`],
+        ".",
+        { timeoutMs: 200, maxOutputBytes: 64 },
+      ));
+      expect(result).toMatchObject({ passed: false, failure: "termination-unconfirmed" });
+      expect(scope.terminationConfirmed).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+    const pid = Number(await readFile(ready, "utf8"));
+    process.kill(-pid, "SIGKILL");
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      try { process.kill(pid, 0); }
+      catch { break; }
+      if (Date.now() > deadline) throw new Error("leaked test child survived SIGKILL");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
   });
   it("kills descendants holding inherited pipes, including a SIGTERM-resistant child", async () => {
     const root = await mkdtemp(join(tmpdir(), "process-hardening-")); roots.push(root);
@@ -87,6 +146,18 @@ describe("bounded process execution", () => {
       expect(await task).toMatchObject({ failure: "cancelled", passed: false });
       expect(scope.processes.size).toBe(0);
       await expect(run("process.exit(0)")).rejects.toThrow("interrupted");
+    });
+  });
+  it("keeps cancellation stable across repeated signals", async () => {
+    const scope = new ExecutionScope();
+    await withinExecution(scope, async () => {
+      const task = run("setInterval(()=>{},1000)");
+      scope.cancel();
+      scope.cancel();
+      scope.cancel();
+      expect(await task).toMatchObject({ failure: "cancelled", passed: false });
+      expect(scope.terminationConfirmed).toBe(true);
+      expect(scope.processes.size).toBe(0);
     });
   });
   it("runs argv commands only in the requested directory", async () => {
