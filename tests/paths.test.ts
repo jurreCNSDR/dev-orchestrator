@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   InvalidRepositoryPathError,
+  assertStatePathOutsideRepository,
   formatResolvedPaths,
   normalizeConfigPaths,
   resolvedPathMismatch,
@@ -91,6 +92,73 @@ describe("repository and record path boundaries", () => {
       changelogPath: join(repositoryPath, "docs", "CHANGELOG.md")
     });
     expect(resolved.backlogRel).toBe(join("docs", "BACKLOG.md"));
+  });
+
+  it("accepts a state path outside the repository root", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const resolved = await resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md",
+      statePath: join(root, "state", "run.json")
+    });
+    expect(resolved.backlogRel).toBe(join("docs", "BACKLOG.md"));
+  });
+
+  it("rejects a state path that resolves inside the repository root", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    await expect(resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md",
+      statePath: join(repositoryPath, ".dev-orchestrator", "run.json")
+    })).rejects.toThrow(/inside the target repository/);
+    await expect(resolveRepositoryPaths({
+      repositoryPath,
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md",
+      statePath: join(repositoryPath, ".dev-orchestrator", "run.json")
+    })).rejects.toThrow(/uncommitted changes/);
+  });
+
+  it("rejects a relative state path inside the repository", async () => {
+    const root = await temporaryRoot();
+    await createRepo(root);
+    await expect(resolveRepositoryPaths({
+      repositoryPath: "repo",
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md",
+      statePath: join("repo", ".dev-orchestrator", "run.json"),
+      baseDir: root
+    })).rejects.toBeInstanceOf(InvalidRepositoryPathError);
+  });
+
+  it("rejects a state path equal to the repository root", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    await expect(assertStatePathOutsideRepository(repositoryPath, repositoryPath, root))
+      .rejects.toThrow(/inside the target repository/);
+  });
+
+  it("rejects an inside state path during config normalization", async () => {
+    const root = await temporaryRoot();
+    const repositoryPath = await createRepo(root);
+    const config: OrchestratorConfig = {
+      repository: "example/repository",
+      repositoryPath,
+      statePath: join(repositoryPath, ".dev-orchestrator", "run.json"),
+      backlogPath: "docs/BACKLOG.md",
+      changelogPath: "docs/CHANGELOG.md",
+      baseBranch: "main",
+      maxReviewCycles: 2,
+      maxVerificationRemediations: 1,
+      validation: [],
+      preflight: { requiredEnv: [], commands: [] },
+      modelPolicy: {}
+    };
+    await expect(normalizeConfigPaths(config)).rejects.toThrow(/inside the target repository/);
   });
 
   it("rejects relative traversal outside the repository root", async () => {

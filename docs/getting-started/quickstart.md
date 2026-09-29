@@ -97,7 +97,7 @@ validation:
   - pnpm build
 ```
 
-`repositoryPath` must be the absolute path to the **top level of your target clone**, not a symlink and not the orchestrator directory. Change `validation` to the **real commands in your target repo**, not the commands that validate Dev Orchestrator. Make sure the configured backlog/changelog paths exist inside the target. Keep the other settings in the copied example unless you know you need to change them. `workflow.yml` is ignored by Git in this project; the local run state is under `.dev-orchestrator/` in the **orchestrator** clone.
+`repositoryPath` must be the absolute path to the **top level of your target clone**, not a symlink and not the orchestrator directory. Change `validation` to the **real commands in your target repo**, not the commands that validate Dev Orchestrator. Make sure the configured backlog/changelog paths exist inside the target. Keep the other settings in the copied example unless you know you need to change them. `workflow.yml` is ignored by Git in this project; the local run state is under `.dev-orchestrator/` in the **orchestrator** clone. `statePath` must stay outside the target repository: a state file inside the target leaves it permanently dirty, so preflight keeps failing with “Target repository has uncommitted changes”.
 
 Size the command output bound once per repository. In the target clone, measure each configured command (combined stdout/stderr):
 

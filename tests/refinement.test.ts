@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 vi.mock("../src/process.js", async (importOriginal) => {
   const original = await importOriginal<typeof import("../src/process.js")>();
@@ -64,6 +66,10 @@ Low.
 const config = {
   repository: "owner/repo",
   repositoryPath: ".",
+  // Local workflow state must resolve outside the target repository
+  // (issue #32); refinement never writes state, but the shared path
+  // validation judges the active configuration.
+  statePath: join(tmpdir(), "dev-orchestrator-refinement-state", "run.json"),
   backlogPath: "docs/BACKLOG.md",
   changelogPath: "docs/CHANGELOG.md",
   baseBranch: "main",

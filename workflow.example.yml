@@ -5,6 +5,10 @@ repository: your-account/your-repository
 # and symlinked record targets are rejected before preflight, and the
 # normalized paths are printed before write-capable work.
 repositoryPath: /absolute/path/to/your-repository
+# statePath is local orchestrator state and must resolve outside the target
+# repository above (relative values resolve against the orchestrator working
+# directory). A state file inside the target leaves it permanently dirty, so
+# preflight keeps failing with "Target repository has uncommitted changes".
 statePath: .dev-orchestrator/run.json
 backlogPath: docs/BACKLOG.md
 changelogPath: docs/CHANGELOG.md

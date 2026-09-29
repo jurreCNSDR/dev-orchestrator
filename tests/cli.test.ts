@@ -8,6 +8,16 @@ describe("run CLI arguments", () => {
     expect(parseRunArguments(["--watch", "--config", "workflow.yml"])).toBeUndefined();
   });
 
+  it("accepts supported flags in every documented position", () => {
+    expect(parseRunArguments(["42", "--watch"])).toBe(42);
+    expect(parseRunArguments(["--watch", "42"])).toBe(42);
+    expect(parseRunArguments(["--config", "custom.yml", "42"])).toBe(42);
+    expect(parseRunArguments(["42", "--config", "custom.yml"])).toBe(42);
+    expect(parseRunArguments(["--poll-seconds", "30", "--backlog"])).toBeUndefined();
+    expect(parseRunArguments(["--backlog", "--poll-seconds", "30", "--watch", "--config", "custom.yml"])).toBeUndefined();
+    expect(parseRunArguments(["42", "--watch", "--config", "custom.yml", "--poll-seconds", "30"])).toBe(42);
+  });
+
   it("ignores the resume-only correction flag value when parsing a run target", () => {
     expect(parseRunArguments(["42", "--corrected-summary", "correction"])).toBe(42);
   });
@@ -17,6 +27,26 @@ describe("run CLI arguments", () => {
       expect(() => parseRunArguments([target])).toThrow("positive decimal integer");
     }
     expect(() => parseRunArguments(["42", "--backlog"])).toThrow("cannot be combined");
+  });
+
+  it("rejects unknown options naming the offender", () => {
+    expect(() => parseRunArguments(["42", "--json"])).toThrow("Unexpected run option: --json");
+    expect(() => parseRunArguments(["42", "--watc"])).toThrow("Unexpected run option: --watc");
+    expect(() => parseRunArguments(["--backlogg"])).toThrow("Unexpected run option: --backlogg");
+    expect(() => parseRunArguments(["run", "--poll-seconds", "30"])).toThrow("positive decimal integer");
+  });
+
+  it("rejects --flag=value forms with an explicit message", () => {
+    expect(() => parseRunArguments(["--poll-seconds=30"])).toThrow("Unexpected run option: --poll-seconds=30");
+    expect(() => parseRunArguments(["42", "--config=workflow.yml"])).toThrow("Unexpected run option: --config=workflow.yml");
+    expect(() => parseRunArguments(["--backlog=true"])).toThrow("Unexpected run option: --backlog=true");
+  });
+
+  it("requires values for value-taking flags", () => {
+    expect(() => parseRunArguments(["--poll-seconds"])).toThrow("--poll-seconds requires a value");
+    expect(() => parseRunArguments(["42", "--config"])).toThrow("--config requires a path");
+    expect(() => parseRunArguments(["--poll-seconds", "--watch"])).toThrow("--poll-seconds requires a value");
+    expect(() => parseRunArguments(["--corrected-summary", "--watch"])).toThrow("--corrected-summary requires a value");
   });
 });
 
