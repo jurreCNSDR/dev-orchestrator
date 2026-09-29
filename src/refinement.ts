@@ -8,7 +8,7 @@ import { formatResolvedPaths, normalizeConfigPaths } from "./paths.js";
 import { compileIssueExecutionPolicy, findWorkflowPolicyWeakenings } from "./workflow-requirements.js";
 import { resolveModelProfile } from "./model-policy.js";
 import { validateRefinementResult } from "./harness.js";
-import { boundIssueContract, checkPromptBudget, resolvePayloadLimits } from "./payloads.js";
+import { boundIssueContract, boundText, checkPromptBudget, resolvePayloadLimits } from "./payloads.js";
 import { HarnessOutputMissingError, HarnessOutputOverflowError, HarnessOutputParseError, HarnessTimeoutError } from "./harness.js";
 import type { RefinementResult } from "./types.js";
 
@@ -123,11 +123,163 @@ export async function refineIssue(
   return { issue, result, applied: true };
 }
 
-export function renderBodyPreview(before: string, after: string): string {
+/**
+ * Maximum terminal bytes for the refinement approval preview (#33).
+ *
+ * Both issue bodies are already bounded individually, but the preview
+ * combines them, so it needs its own ceiling. Overflow is marked
+ * explicitly by `boundText` instead of growing terminal output.
+ */
+export const REFINEMENT_PREVIEW_MAX_BYTES = 16_384;
+const REFINEMENT_PREVIEW_CONTEXT_LINES = 2;
+const REFINEMENT_DIFF_CELL_LIMIT = 1_000_000;
+
+type PreviewOpKind = "equal" | "delete" | "insert";
+
+interface PreviewOp {
+  kind: PreviewOpKind;
+  line: string;
+}
+
+function splitPreviewLines(value: string): string[] {
+  if (value === "") return [];
+  return value.split(/\r?\n/);
+}
+
+function previewSectionHeading(line: string): string | null {
+  const match = line.match(/^#{1,6}\s+(.+?)\s*$/);
+  return match ? line.trim() : null;
+}
+
+function diffPreviewLines(beforeLines: string[], afterLines: string[]): PreviewOp[] {
+  let prefix = 0;
+  while (
+    prefix < beforeLines.length &&
+    prefix < afterLines.length &&
+    beforeLines[prefix] === afterLines[prefix]
+  ) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < beforeLines.length - prefix &&
+    suffix < afterLines.length - prefix &&
+    beforeLines[beforeLines.length - 1 - suffix] === afterLines[afterLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  const beforeMid = beforeLines.slice(prefix, beforeLines.length - suffix);
+  const afterMid = afterLines.slice(prefix, afterLines.length - suffix);
+  const middle: PreviewOp[] = [];
+  if (beforeMid.length > 0 || afterMid.length > 0) {
+    if (beforeMid.length * afterMid.length > REFINEMENT_DIFF_CELL_LIMIT) {
+      for (const line of beforeMid) middle.push({ kind: "delete", line });
+      for (const line of afterMid) middle.push({ kind: "insert", line });
+    } else {
+      const rows = beforeMid.length + 1;
+      const cols = afterMid.length + 1;
+      const table = new Uint32Array(rows * cols);
+      for (let i = 1; i <= beforeMid.length; i += 1) {
+        for (let j = 1; j <= afterMid.length; j += 1) {
+          if (beforeMid[i - 1] === afterMid[j - 1]) {
+            table[i * cols + j] = table[(i - 1) * cols + (j - 1)] + 1;
+          } else {
+            const up = table[(i - 1) * cols + j];
+            const left = table[i * cols + (j - 1)];
+            table[i * cols + j] = up >= left ? up : left;
+          }
+        }
+      }
+      let i = beforeMid.length;
+      let j = afterMid.length;
+      const reversed: PreviewOp[] = [];
+      while (i > 0 && j > 0) {
+        if (beforeMid[i - 1] === afterMid[j - 1]) {
+          reversed.push({ kind: "equal", line: beforeMid[i - 1] as string });
+          i -= 1;
+          j -= 1;
+        } else if (table[(i - 1) * cols + j] >= table[i * cols + (j - 1)]) {
+          reversed.push({ kind: "delete", line: beforeMid[i - 1] as string });
+          i -= 1;
+        } else {
+          reversed.push({ kind: "insert", line: afterMid[j - 1] as string });
+          j -= 1;
+        }
+      }
+      while (i > 0) {
+        reversed.push({ kind: "delete", line: beforeMid[i - 1] as string });
+        i -= 1;
+      }
+      while (j > 0) {
+        reversed.push({ kind: "insert", line: afterMid[j - 1] as string });
+        j -= 1;
+      }
+      reversed.reverse();
+      middle.push(...reversed);
+    }
+  }
+  const ops: PreviewOp[] = [];
+  for (let index = 0; index < prefix; index += 1) {
+    ops.push({ kind: "equal", line: beforeLines[index] as string });
+  }
+  ops.push(...middle);
+  for (let index = 0; index < suffix; index += 1) {
+    ops.push({ kind: "equal", line: beforeLines[beforeLines.length - suffix + index] as string });
+  }
+  return ops;
+}
+
+export function renderBodyPreview(before: string, after: string, maxBytes: number = REFINEMENT_PREVIEW_MAX_BYTES): string {
+  const ops = diffPreviewLines(splitPreviewLines(before), splitPreviewLines(after));
   const lines = ["--- current issue body", "+++ proposed issue body"];
-  for (const line of before.split("\n")) lines.push(`- ${line}`);
-  for (const line of after.split("\n")) lines.push(`+ ${line}`);
-  return lines.join("\n");
+  const changed = ops.map((op) => op.kind !== "equal");
+  if (!changed.some(Boolean)) {
+    for (const op of ops) lines.push(`  ${op.line}`);
+    return boundText(lines.join("\n"), maxBytes).text;
+  }
+  const hunks: Array<{ start: number; end: number }> = [];
+  for (let index = 0; index < ops.length; index += 1) {
+    if (!changed[index]) continue;
+    const start = Math.max(0, index - REFINEMENT_PREVIEW_CONTEXT_LINES);
+    const end = Math.min(ops.length, index + REFINEMENT_PREVIEW_CONTEXT_LINES + 1);
+    const previous = hunks[hunks.length - 1];
+    if (previous && start <= previous.end) {
+      previous.end = Math.max(previous.end, end);
+    } else {
+      hunks.push({ start, end });
+    }
+  }
+  let section: string | null = null;
+  let opIndex = 0;
+  for (const hunk of hunks) {
+    while (opIndex < hunk.start) {
+      const heading = previewSectionHeading((ops[opIndex] as PreviewOp).line);
+      if (heading) section = heading;
+      opIndex += 1;
+    }
+    // The hunk header names the section governing the first change, including
+    // headings inside the hunk's own leading context (e.g. a change at the
+    // very start of the body whose heading has no preceding ops).
+    let headerSection: string | null = section;
+    for (let index = hunk.start; index < hunk.end; index += 1) {
+      const op = ops[index] as PreviewOp;
+      if (op.kind !== "equal") break;
+      const heading = previewSectionHeading(op.line);
+      if (heading) headerSection = heading;
+    }
+    section = headerSection;
+    lines.push(section ? `@@ ${section} @@` : "@@");
+    for (let index = hunk.start; index < hunk.end; index += 1) {
+      const op = ops[index] as PreviewOp;
+      if (op.kind === "equal") lines.push(`  ${op.line}`);
+      else if (op.kind === "delete") lines.push(`- ${op.line}`);
+      else lines.push(`+ ${op.line}`);
+      const heading = previewSectionHeading(op.line);
+      if (heading) section = heading;
+    }
+    opIndex = hunk.end;
+  }
+  return boundText(lines.join("\n"), maxBytes).text;
 }
 
 async function confirmInTerminal(question: string): Promise<boolean> {

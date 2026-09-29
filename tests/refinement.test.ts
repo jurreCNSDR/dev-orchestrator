@@ -23,7 +23,7 @@ vi.mock("../src/process.js", async (importOriginal) => {
     })
   };
 });
-import { refineIssue } from "../src/refinement.js";
+import { REFINEMENT_PREVIEW_MAX_BYTES, refineIssue, renderBodyPreview } from "../src/refinement.js";
 import { validateRefinementResult } from "../src/harness.js";
 import type { GitHubIssue, GitHubPort } from "../src/github.js";
 import type { CodingHarness } from "../src/harness.js";
@@ -31,6 +31,7 @@ import type { OrchestratorConfig } from "../src/config.js";
 import type { RefinementResult } from "../src/types.js";
 import { CodexCliHarness } from "../src/harness.js";
 import { findWorkflowPolicyWeakenings } from "../src/workflow-requirements.js";
+import { utf8Bytes } from "../src/payloads.js";
 
 const body = `# Phase
 v0.0.1
@@ -273,5 +274,70 @@ describe("issue refinement", () => {
       write: (line: string) => { lines.push(line); }
     });
     expect(lines.some((line) => line.includes("Resolved repository paths:"))).toBe(true);
+  });
+});
+
+describe("renderBodyPreview", () => {
+  const unchanged = [
+    "## Goal",
+    "",
+    "Make the issue ready.",
+    "",
+    "## Risk",
+    "",
+    "Low.",
+  ].join("\n");
+
+  it("renders an unchanged body as context only", () => {
+    const first = renderBodyPreview(unchanged, unchanged);
+    const second = renderBodyPreview(unchanged, unchanged);
+    expect(first).toBe(second);
+    expect(first).toContain("--- current issue body");
+    expect(first).toContain("+++ proposed issue body");
+    const contentLines = first.split("\n").slice(2);
+    expect(contentLines.length).toBeGreaterThan(0);
+    for (const line of contentLines) expect(line.startsWith("  ")).toBe(true);
+  });
+
+  it("shows a single-section edit with its heading", () => {
+    const before = ["## Goal", "", "Make the issue ready.", "", "## Risk", "", "Low."].join("\n");
+    const after = ["## Goal", "", "Make the issue shippable.", "", "## Risk", "", "Low."].join("\n");
+    const preview = renderBodyPreview(before, after);
+    expect(preview).toContain("- Make the issue ready.");
+    expect(preview).toContain("+ Make the issue shippable.");
+    expect(preview).toContain("@@ ## Goal @@");
+    expect(preview).not.toContain("payload truncated by dev-orchestrator");
+    expect(renderBodyPreview(before, after)).toBe(preview);
+  });
+
+  it("shows an added section", () => {
+    const before = ["## Goal", "", "Make the issue ready."].join("\n");
+    const after = ["## Goal", "", "Make the issue ready.", "", "## Risk", "", "Low."].join("\n");
+    const preview = renderBodyPreview(before, after);
+    expect(preview).toContain("+ ## Risk");
+    expect(preview).toContain("+ Low.");
+    expect(preview).toContain("@@");
+  });
+
+  it("shows a removed section", () => {
+    const before = ["## Goal", "", "Make the issue ready.", "", "## Risk", "", "Low."].join("\n");
+    const after = ["## Goal", "", "Make the issue ready."].join("\n");
+    const preview = renderBodyPreview(before, after);
+    expect(preview).toContain("- ## Risk");
+    expect(preview).toContain("- Low.");
+    expect(preview).toContain("@@");
+  });
+
+  it("bounds an oversized body with an explicit marker", () => {
+    const before = Array.from({ length: 3000 }, (_, index) => `Before line ${index} with padding text`).join("\n");
+    const after = Array.from({ length: 3000 }, (_, index) => `After line ${index} with padding text`).join("\n");
+    const preview = renderBodyPreview(before, after, 1024);
+    expect(utf8Bytes(preview)).toBeLessThanOrEqual(1024);
+    expect(preview).toContain("payload truncated by dev-orchestrator");
+    expect(renderBodyPreview(before, after, 1024)).toBe(preview);
+  });
+
+  it("uses a 16 KiB default preview budget", () => {
+    expect(REFINEMENT_PREVIEW_MAX_BYTES).toBe(16_384);
   });
 });
