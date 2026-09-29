@@ -85,7 +85,7 @@ Second hardening pass, from the pre-dogfooding audit of the merged v0.0.1 loop. 
 - [x] #31 — Make near-miss owner-decision replies self-diagnosing
 - [x] #32 — Reject unknown run flags and validate state-file placement
 - [x] #33 — Render the refinement preview as a line diff
-- [ ] #34 — Investigate descendant-detection false positives during dogfooding
+- [x] #34 — Investigate descendant-detection false positives during dogfooding
 - [x] #37 — Make process-termination confirmation event-driven instead of wall-clock polling
 - [x] #49 — Refresh CI actions off the deprecated Node 20 runtime
 
