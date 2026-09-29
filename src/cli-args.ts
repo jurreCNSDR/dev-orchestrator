@@ -1,9 +1,24 @@
 export function parseRunArguments(args: string[]): number | undefined {
-  const positional = args.filter((arg, index) => {
-    if (arg === "--backlog" || arg === "--watch" || arg === "--poll-seconds" || arg === "--config" || arg === "--corrected-summary") return false;
-    if (index > 0 && (args[index - 1] === "--poll-seconds" || args[index - 1] === "--config" || args[index - 1] === "--corrected-summary")) return false;
-    return true;
-  });
+  const positional: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--backlog" || arg === "--watch") continue;
+    if (arg === "--poll-seconds" || arg === "--corrected-summary") {
+      if (!args[index + 1] || args[index + 1]!.startsWith("--")) throw new Error(`${arg} requires a value.`);
+      index += 1;
+      continue;
+    }
+    if (arg === "--config") {
+      if (!args[index + 1] || args[index + 1]!.startsWith("--")) throw new Error("--config requires a path.");
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      if (arg.includes("=")) throw new Error(`Unexpected run option: ${arg} (use "--flag value" with a space, not "--flag=value").`);
+      throw new Error(`Unexpected run option: ${arg}`);
+    }
+    positional.push(arg);
+  }
 
   if (args.includes("--backlog") && positional.length) {
     throw new Error("--backlog cannot be combined with an explicit issue number.");

@@ -10,7 +10,7 @@ import type { OrchestratorConfig } from "../../src/config.js";
 const [root, mode, behavior = "hold"] = process.argv.slice(2);
 if (behavior === "git" || behavior === "harness") process.env.PATH = `${root}/bin:${process.env.PATH}`;
 const config: OrchestratorConfig = {
-  repository: "owner/repo", repositoryPath: root!, statePath: `${root}/run.json`, backlogPath: "BACKLOG.md", changelogPath: "CHANGELOG.md", baseBranch: "main",
+  repository: "owner/repo", repositoryPath: root!, statePath: `${root}-state/run.json`, backlogPath: "BACKLOG.md", changelogPath: "CHANGELOG.md", baseBranch: "main",
   maxReviewCycles: 0, maxVerificationRemediations: 0, validation: [], preflight: { commands: [], requiredEnv: [] }, modelPolicy: {}
 };
 const unexpected = async () => { process.send?.("MUTATION"); throw new Error("Unexpected mutation"); };

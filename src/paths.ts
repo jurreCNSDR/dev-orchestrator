@@ -20,6 +20,16 @@ export interface RepositoryPathInput {
   repositoryPath: string;
   backlogPath: string;
   changelogPath: string;
+  /**
+   * Local workflow state file. Must resolve outside the repository root:
+   * a state file inside the target repository leaves it permanently dirty,
+   * which then fails preflight cleanliness checks without naming the cause.
+   * Optional so read-only diagnostics can resolve repository/record paths
+   * without a state value; pass the configured `statePath` (or its default)
+   * from every write-capable entry point. Relative values resolve against
+   * `baseDir`, like relative repository paths.
+   */
+  statePath?: string;
   /** Directory relative repository paths resolve against. Defaults to the process working directory. */
   baseDir?: string;
 }
@@ -73,6 +83,12 @@ async function readSmallRef(path: string, what: string, repositoryRoot: string):
  *   unreadable files fail here with an actionable message rather than
  *   mid-finalization. For missing files every ancestor up to the repository
  *   root must be contained, symlink-free and a directory.
+ * - The state path must resolve outside the repository root. A state file
+ *   inside the target repository leaves it permanently dirty, which then
+ *   fails preflight cleanliness checks without naming the state file as the
+ *   cause. Both lexical and canonical (nearest-existing-ancestor) resolutions
+ *   are judged, since the state file need not exist yet and configured paths
+ *   may alias the root; pass the configured value.
  * - Finalization re-validates both records against the worktree root
  *   immediately before reading or writing them
  *   (`assertWorktreeRecordBounds`), since the pre-run check cannot cover
@@ -82,6 +98,7 @@ export async function resolveRepositoryPaths(input: RepositoryPathInput): Promis
   const baseDir = input.baseDir ?? process.cwd();
   if (!input.repositoryPath) fail("Configured repository path is empty.");
   const { root: repositoryRoot, gitDir } = await resolveRepositoryRoot(input.repositoryPath, baseDir);
+  if (input.statePath !== undefined) await assertStatePathOutsideRepository(input.statePath, repositoryRoot, baseDir);
   const backlogAbs = await resolveRecordPath("backlog", input.backlogPath, repositoryRoot);
   const changelogAbs = await resolveRecordPath("changelog", input.changelogPath, repositoryRoot);
   return {
@@ -295,6 +312,56 @@ function isOutsideRoot(repositoryRoot: string, candidate: string): boolean {
 }
 
 /**
+ * Reject a state path that resolves inside the repository root (issue #32).
+ * The state file is untracked local workflow state: inside the target
+ * repository it leaves that repository permanently dirty, so `git status`
+ * is never clean and every later preflight fails with "Target repository
+ * has uncommitted changes" without naming the state file as the cause.
+ * Both the lexical resolution (relative values resolve against `baseDir`)
+ * and the canonical resolution through the nearest existing ancestor are
+ * judged: the state file or its parents need not exist yet, and either
+ * view resolving inside fails closed. Canonicalization matters on hosts
+ * where the configured path aliases the root (for example `/var` versus
+ * `/private/var` on macOS), which a purely lexical comparison misses.
+ */
+export async function assertStatePathOutsideRepository(statePath: string, repositoryRoot: string, baseDir: string = process.cwd()): Promise<void> {
+  if (!statePath) fail("Configured state path is empty.");
+  const lexical = isAbsolute(statePath) ? statePath : resolve(baseDir, statePath);
+  const candidates = [lexical, await canonicalizeExistingBase(lexical)];
+  for (const candidate of candidates) {
+    const outward = relative(repositoryRoot, candidate);
+    const inside = outward === "" || (outward !== ".." && !outward.startsWith(`..${sep}`) && !isAbsolute(outward));
+    if (inside) {
+      fail(`Configured state path resolves inside the target repository (${lexical} within ${repositoryRoot}). Keep the state file outside the target repository; otherwise the repository is permanently dirty and preflight fails with "Target repository has uncommitted changes".`);
+    }
+  }
+}
+
+/**
+ * Resolve the canonical location of a path that may not exist yet by
+ * resolving the nearest existing ancestor and rejoining the remainder.
+ * Falls back to the input when nothing up to the filesystem root resolves.
+ */
+async function canonicalizeExistingBase(lexical: string): Promise<string> {
+  let current = lexical;
+  const suffix: string[] = [];
+  for (let depth = 0; depth <= 100; depth += 1) {
+    try {
+      const canonicalBase = await realpath(current);
+      return suffix.length ? join(canonicalBase, ...suffix) : canonicalBase;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return lexical;
+      const base = current.slice(parent.length + 1);
+      if (!base) return lexical;
+      suffix.unshift(base);
+      current = parent;
+    }
+  }
+  return lexical;
+}
+
+/**
  * Walk every ancestor of a missing record path up to (excluding) the
  * repository root. Checking only the immediate parent misses nested links
  * such as `docs/sub` pointing outside while the record itself is absent:
@@ -414,6 +481,7 @@ export async function normalizeConfigPaths(config: OrchestratorConfig, baseDir?:
     repositoryPath: config.repositoryPath,
     backlogPath: config.backlogPath,
     changelogPath: config.changelogPath,
+    statePath: config.statePath ?? ".dev-orchestrator/run.json",
     baseDir
   });
   config.repositoryPath = resolved.repositoryRoot;

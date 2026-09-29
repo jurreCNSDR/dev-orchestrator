@@ -15,6 +15,11 @@ afterEach(async () => {
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "lock-hardening-"));
   roots.push(root);
+  // Workflow state must live outside the target repository (issue #32), so
+  // runner fixtures use a sibling state directory; lock-only tests below
+  // keep using paths inside the fixture where no path validation runs.
+  await mkdir(`${root}-state`, { recursive: true });
+  roots.push(`${root}-state`);
   // Runner fixtures must satisfy repository/record path boundaries with a
   // real Git repository (a bare `.git/HEAD` marker no longer validates).
   // Lock-only tests ignore these files.
@@ -37,7 +42,7 @@ function worker(root: string, mode = "run", behavior = "hold") {
 }
 describe("workflow lock recovery and process admission", () => {
   it("shows corrupt locks in status with missing/invalid state and recovers through the CLI", async () => {
-    const root = await fixture(), statePath = join(root, "run.json"), config = join(root, "workflow.yml");
+    const root = await fixture(), statePath = join(`${root}-state`, "run.json"), config = join(root, "workflow.yml");
     await writeFile(config, JSON.stringify({ repository: "owner/repo", repositoryPath: root, statePath }));
     await writeFile(`${statePath}.lock`, "");
     const cli = (command: string, ...args: string[]) => execa(process.execPath, ["--import", "tsx", "src/cli.ts", command, "--config", config, ...args], { reject: false });
@@ -80,17 +85,17 @@ describe("workflow lock recovery and process admission", () => {
   it("refuses run, backlog and resume contenders before any adapter or state mutation", async () => {
     const root = await fixture();
     const holder = worker(root); expect((await once(holder.child, "message"))[0]).toBe("ADMITTED");
-    const before = await readFile(join(root, "run.json.lock"));
+    const before = await readFile(join(`${root}-state`, "run.json.lock"));
     const contenders = [worker(root, "run"), worker(root, "backlog"), worker(root, "resume")];
     await Promise.all(contenders.map((item) => item.exited));
     for (const contender of contenders) {
       expect(contender.messages).toHaveLength(1);
       expect(String(contender.messages[0])).toContain("Workflow lock");
     }
-    expect(await readFile(join(root, "run.json.lock"))).toEqual(before);
-    await expect(stat(join(root, "run.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(`${root}-state`, "run.json.lock"))).toEqual(before);
+    await expect(stat(join(`${root}-state`, "run.json"))).rejects.toMatchObject({ code: "ENOENT" });
     holder.child.send("release"); await holder.exited;
-    expect(await inspectLock(join(root, "run.json.lock"))).toEqual({ status: "absent" });
+    expect(await inspectLock(join(`${root}-state`, "run.json.lock"))).toEqual({ status: "absent" });
   });
   it("admits only one of two simultaneous runner processes", async () => {
     const root = await fixture(), first = worker(root), second = worker(root);
@@ -100,7 +105,7 @@ describe("workflow lock recovery and process admission", () => {
     expect([...first.messages, ...second.messages].filter((item) => item === "ADMITTED")).toHaveLength(1);
     const owner = first.messages.includes("ADMITTED") ? first : second;
     owner.child.send("release"); await Promise.all([first.exited, second.exited]);
-    expect(await inspectLock(join(root, "run.json.lock"))).toEqual({ status: "absent" });
+    expect(await inspectLock(join(`${root}-state`, "run.json.lock"))).toEqual({ status: "absent" });
   });
   it.each(["process", "git", "harness"])("keeps ownership during %s shutdown, including repeated signals", async (behavior) => {
     const root = await fixture();
@@ -128,13 +133,13 @@ describe("workflow lock recovery and process admission", () => {
     expect(contender.messages.some((item) => String(item).includes("Workflow lock"))).toBe(true);
     await holder.exited;
     expect(holder.messages).not.toContain("MUTATION");
-    expect(await inspectLock(join(root, "run.json.lock"))).toEqual({ status: "absent" });
+    expect(await inspectLock(join(`${root}-state`, "run.json.lock"))).toEqual({ status: "absent" });
   }, 6000);
   it("retains the lock when shutdown cannot be confirmed", async () => {
     const root = await fixture(), holder = worker(root, "run", "uncertain");
     await holder.exited;
     expect(holder.messages.some((item) => String(item).includes("Lock retained"))).toBe(true);
-    expect((await inspectLock(join(root, "run.json.lock"))).status).toBe("valid");
-    await recoverLock(join(root, "run.json.lock"));
+    expect((await inspectLock(join(`${root}-state`, "run.json.lock"))).status).toBe("valid");
+    await recoverLock(join(`${root}-state`, "run.json.lock"));
   });
 });
